@@ -378,7 +378,7 @@ fn decode_entities(text: &str) -> String {
         rest = &rest[at..];
         let decoded = rest[1..]
             .find(';')
-            .filter(|&end| end <= 10)
+            .filter(|end| (1..=10).contains(end))
             .and_then(|end| Some((entity(&rest[1..=end])?, end + 2)));
         match decoded {
             Some((c, len)) => {
@@ -570,6 +570,37 @@ mod tests {
             strip_html("don&#8217;t &#x2014; a&#xA0;b &bogus; &#xZZ; R&D"),
             "don\u{2019}t \u{2014} a b &bogus; &#xZZ; R&D"
         );
+    }
+
+    #[test]
+    fn malformed_entities_stay_as_written() {
+        for text in [
+            "&;",
+            "&",
+            ";&",
+            "&&;",
+            "a&;b",
+            "&#;",
+            "&#x;",
+            "&#X;",
+            "&x;",
+            "&#-1;",
+            "&#xD800;",
+            "&#1114112;",
+            "&#99999999999;",
+            "&#xFFFFFFFFF;",
+            "&amp",
+            "&ampamp;",
+            "&é;",
+            "&#é;",
+            "&#xé;",
+            "&verylongname;",
+        ] {
+            assert_eq!(decode_entities(text), text);
+        }
+        assert_eq!(decode_entities("&&amp;"), "&&");
+        assert_eq!(decode_entities("&;&lt;"), "&;<");
+        assert_eq!(decode_entities("é&amp;é"), "é&é");
     }
 
     #[test]
