@@ -213,7 +213,7 @@ pub fn run(compositor: Compositor, installer: &'static [u8]) -> Result<()> {
     let _ = crate::selection::take_foreground(hwnd);
     unsafe {
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

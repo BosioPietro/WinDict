@@ -499,7 +499,7 @@ pub fn run(
             let _ = PostMessageW(Some(hwnd), WM_APP_TASK, task_param(task), LPARAM(0));
         }
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -631,7 +631,7 @@ fn spawn_capture_thread(events: Events) -> CaptureThread {
         // Create the message queue before announcing ourselves.
         let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
         let _ = ready.send(GetCurrentThreadId());
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             if msg.hwnd.is_invalid() && msg.message == WM_APP_CAPTURE {
                 let id = msg.wParam.0 as u64;
                 let use_ui_automation = msg.lParam.0 & CAPTURE_UI_AUTOMATION != 0;
