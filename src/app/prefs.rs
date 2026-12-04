@@ -35,6 +35,8 @@ impl App {
 
     /// Opens the settings window, or brings it back to the front.
     pub(super) fn open_settings(&mut self) {
+        // Not under the full-screen overlay of a scan under way.
+        self.cancel_scan();
         if let Some(hwnd) = self.settings.as_ref().filter(|s| s.visible).map(|s| s.hwnd) {
             unsafe {
                 if IsIconic(hwnd).as_bool() {

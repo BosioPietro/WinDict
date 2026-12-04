@@ -31,19 +31,19 @@ impl App {
         let not_found = not_found.map(|place| (place, text.clone()));
         std::thread::spawn(move || {
             let gloss = gloss::with_dictionaries(&text, None, &preferred);
-            events.send(Event::Glossed(Glossed {
-                id,
+            let glossed = Glossed {
                 anchor,
                 in_place,
                 gloss,
                 not_found,
-            }));
+            };
+            events.card(id, CardEvent::Glossed(glossed));
         });
     }
 
-    pub(super) fn on_glossed(&mut self, glossed: Glossed) {
+    pub(super) fn on_glossed(&mut self, id: u64, glossed: Glossed) {
         let visible = self.visible_popup().is_some();
-        if glossed.id != self.card.request || (glossed.in_place && !visible) {
+        if id != self.card.request || (glossed.in_place && !visible) {
             return;
         }
         let gloss = glossed

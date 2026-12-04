@@ -20,8 +20,8 @@ use crate::win::{self, Window};
 const CLASS: PCWSTR = w!("WinDict.Snip");
 /// How bright the screen is around the area, out of 256.
 const DIM: u32 = 140;
-/// The area's border, in pixels: outside it, so it hides none of it.
-const BORDER: i32 = 2;
+/// The area's border, in DIPs: outside it, so it hides none of it.
+const BORDER: f32 = 2.0;
 /// Smaller than this each way, in pixels, a drag is taken for a slip.
 const MIN_SIZE: i32 = 4;
 /// The hint's text size, how far it's in from its edges, and how far down
@@ -36,14 +36,16 @@ const FADE_TIMER: usize = 1;
 const FADE_TICK_MS: u32 = 10;
 
 thread_local! {
-    static OVERLAY: RefCell<Option<Overlay>> = const { RefCell::new(None) };
+    // The overlay, with the window it's for: a Snip dropped after the
+    // next one opened mustn't take that one's.
+    static OVERLAY: RefCell<Option<(HWND, Overlay)>> = const { RefCell::new(None) };
 }
 
 /// The window an area is picked in. It tells `notify` with `msg` once one
 /// is, with a WPARAM of 1, or once it's given up on, with 0; it goes when
 /// dropped.
 pub struct Snip {
-    _window: Window,
+    window: Window,
 }
 
 impl Snip {
@@ -59,9 +61,9 @@ impl Snip {
                 GetSystemMetrics(SM_CYVIRTUALSCREEN),
             )
         };
-        if w <= 0 || h <= 0 {
-            return None;
-        }
+        let len = pixel_bytes(w, h)?;
+        let (work, scale) = ui::monitor_at(near);
+        let border = (BORDER * scale).round().max(1.0) as i32;
         let bright = Surface::new(w, h)?;
         let dim = Surface::new(w, h)?;
         let back = Surface::new(w, h)?;
@@ -73,7 +75,6 @@ impl Snip {
             copied.ok()?;
             let _ = GdiFlush();
         }
-        let len = (w * h * 4) as usize;
         let (from, to) = unsafe {
             (
                 std::slice::from_raw_parts(bright.bits, len),
@@ -83,7 +84,7 @@ impl Snip {
         for (d, s) in to.iter_mut().zip(from) {
             *d = ((*s as u32 * DIM) >> 8) as u8;
         }
-        let hint = hint(&dim, (x, y), near);
+        let hint = hint(&dim, (x, y), work, scale);
         register();
         let window = Window::create(
             CLASS,
@@ -94,7 +95,7 @@ impl Snip {
         .ok()?;
         let hwnd = window.hwnd();
         let (r, g, b) = accent;
-        OVERLAY.set(Some(Overlay {
+        let overlay = Overlay {
             notify,
             msg,
             size: (w, h),
@@ -104,11 +105,15 @@ impl Snip {
             back,
             hint,
             accent: COLORREF(r as u32 | (g as u32) << 8 | (b as u32) << 16),
+            border,
             from: None,
             to: (0, 0),
             picked: None,
             done: false,
-        }));
+        };
+        // Only while nothing's using the one there; the one replaced, if
+        // any, goes once the slot's let go.
+        let _replaced = put(&OVERLAY, hwnd, overlay).ok()?;
         // The pointer may be on the hint already.
         let mut pointer = POINT::default();
         if unsafe { GetCursorPos(&mut pointer) }.is_ok() {
@@ -124,7 +129,7 @@ impl Snip {
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_SHOWWINDOW);
         }
         selection::take_foreground(hwnd);
-        Some(Snip { _window: window })
+        Some(Snip { window })
     }
 
     /// The area picked, if one was: what it showed, and where it is on the
@@ -133,13 +138,12 @@ impl Snip {
         with(|o| {
             let area = o.picked?;
             let (w, h) = (area.right - area.left, area.bottom - area.top);
-            let all = unsafe {
-                std::slice::from_raw_parts(o.bright.bits, (o.size.0 * o.size.1 * 4) as usize)
-            };
-            let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+            let all = unsafe { std::slice::from_raw_parts(o.bright.bits, o.bright.len) };
+            let mut pixels = Vec::with_capacity(pixel_bytes(w, h)?);
+            let (stride, row) = (pixel_bytes(o.size.0, 1)?, pixel_bytes(w, 1)?);
             for y in area.top..area.bottom {
-                let start = ((y * o.size.0 + area.left) * 4) as usize;
-                pixels.extend_from_slice(&all[start..start + (w * 4) as usize]);
+                let start = y as usize * stride + area.left as usize * 4;
+                pixels.extend_from_slice(all.get(start..start + row)?);
             }
             let picture = Picture {
                 pixels,
@@ -161,8 +165,9 @@ impl Snip {
 
 impl Drop for Snip {
     fn drop(&mut self) {
-        // What it showed goes before its window does.
-        OVERLAY.take();
+        // What it showed goes before its window does; unless it's another
+        // Snip's, opened before this one was dropped.
+        drop(take_own(&OVERLAY, self.window.hwnd()));
     }
 }
 
@@ -179,6 +184,8 @@ struct Overlay {
     back: Surface,
     hint: Option<Hint>,
     accent: COLORREF,
+    /// How thick the area's border is, in pixels.
+    border: i32,
     /// Where the drag started, while there's one, and where it's got to,
     /// in window pixels.
     from: Option<(i32, i32)>,
@@ -234,10 +241,50 @@ struct Surface {
     bitmap: HBITMAP,
     old: HGDIOBJ,
     bits: *mut u8,
+    /// How many bytes `bits` has.
+    len: usize,
+}
+
+/// How many bytes a 32-bit bitmap `w` by `h` takes, if it's a size one can
+/// have and it fits.
+fn pixel_bytes(w: i32, h: i32) -> Option<usize> {
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    (w as usize).checked_mul(h as usize)?.checked_mul(4)
+}
+
+/// Puts `value` in `slot`, for the window `hwnd`; fails while the slot's
+/// in use. Hands back what was there, to drop once it's let go.
+fn put<T>(
+    slot: &'static std::thread::LocalKey<RefCell<Option<(HWND, T)>>>,
+    hwnd: HWND,
+    value: T,
+) -> Result<Option<(HWND, T)>, T> {
+    slot.with(|s| match s.try_borrow_mut() {
+        Ok(mut s) => Ok(s.replace((hwnd, value))),
+        Err(_) => Err(value),
+    })
+}
+
+/// Takes what's in `slot` if it's the window `hwnd`'s, and the slot's not
+/// in use.
+fn take_own<T>(
+    slot: &'static std::thread::LocalKey<RefCell<Option<(HWND, T)>>>,
+    hwnd: HWND,
+) -> Option<T> {
+    slot.with(|s| {
+        let mut s = s.try_borrow_mut().ok()?;
+        if s.as_ref()?.0 != hwnd {
+            return None;
+        }
+        s.take().map(|(_, value)| value)
+    })
 }
 
 impl Surface {
     fn new(w: i32, h: i32) -> Option<Surface> {
+        let len = pixel_bytes(w, h)?;
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -252,9 +299,12 @@ impl Surface {
         };
         unsafe {
             let dc = CreateCompatibleDC(None);
+            if dc.is_invalid() {
+                return None;
+            }
             let mut bits = std::ptr::null_mut();
-            let Ok(bitmap) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)
-            else {
+            let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0);
+            let Some(bitmap) = bitmap.ok().filter(|_| !bits.is_null()) else {
                 let _ = DeleteDC(dc);
                 return None;
             };
@@ -264,6 +314,7 @@ impl Surface {
                 bitmap,
                 old,
                 bits: bits.cast(),
+                len,
             })
         }
     }
@@ -282,7 +333,7 @@ impl Drop for Surface {
 /// Runs `f` on the overlay, unless there's none, or it's in use: some
 /// calls send the window messages before they return.
 fn with<R>(f: impl FnOnce(&mut Overlay) -> R) -> Option<R> {
-    OVERLAY.with(|o| o.try_borrow_mut().ok()?.as_mut().map(f))
+    OVERLAY.with(|o| o.try_borrow_mut().ok()?.as_mut().map(|(_, o)| f(o)))
 }
 
 fn register() {
@@ -300,21 +351,21 @@ fn register() {
 }
 
 /// The area that changes as the drag goes from `before` to `after`, with
-/// their borders.
-fn changed(hwnd: HWND, before: Option<RECT>, after: Option<RECT>) {
+/// their borders, `border` pixels thick.
+fn changed(hwnd: HWND, border: i32, before: Option<RECT>, after: Option<RECT>) {
     for area in [before, after].into_iter().flatten() {
         let mut r = area;
         unsafe {
-            let _ = InflateRect(&mut r, BORDER + 1, BORDER + 1);
+            let _ = InflateRect(&mut r, border + 1, border + 1);
             let _ = InvalidateRect(Some(hwnd), Some(&r), false);
         }
     }
 }
 
-/// What to do, in a pill at the top of the monitor `near` is on, over
-/// the dimmed screen `dim`, whose top-left is at `origin` on the screen.
-fn hint(dim: &Surface, origin: (i32, i32), near: POINT) -> Option<Hint> {
-    let (work, scale) = ui::monitor_at(near);
+/// What to do, in a pill at the top of the monitor whose work area is
+/// `work`, at `scale`, over the dimmed screen `dim`, whose top-left is at
+/// `origin` on the screen. On a monitor too narrow for it, it's cut short.
+fn hint(dim: &Surface, origin: (i32, i32), work: RECT, scale: f32) -> Option<Hint> {
     let px = |dips: f32| (dips * scale).round() as i32;
     let mut text: Vec<u16> = tr().scan_hint.encode_utf16().collect();
     unsafe {
@@ -345,6 +396,7 @@ fn hint(dim: &Surface, origin: (i32, i32), near: POINT) -> Option<Hint> {
         SelectObject(dim.dc, old);
         let (pad_x, pad_y) = (px(HINT_PAD.0), px(HINT_PAD.1));
         let (w, h) = (size.right + 2 * pad_x, size.bottom + 2 * pad_y);
+        let w = w.min(work.right - work.left);
         let Some(pill) = Surface::new(w, h) else {
             let _ = DeleteObject(font.into());
             return None;
@@ -363,16 +415,17 @@ fn hint(dim: &Surface, origin: (i32, i32), near: POINT) -> Option<Hint> {
         let old = SelectObject(pill.dc, font.into());
         SetBkMode(pill.dc, TRANSPARENT);
         SetTextColor(pill.dc, COLORREF(0xFFFFFF));
-        let mut all = RECT {
-            right: w,
+        let mut inside = RECT {
+            left: pad_x.min(w / 2),
+            top: 0,
+            right: w - pad_x.min(w / 2),
             bottom: h,
-            ..Default::default()
         };
         DrawTextW(
             pill.dc,
             &mut text,
-            &mut all,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            &mut inside,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
         );
         SelectObject(pill.dc, old);
         let _ = DeleteObject(font.into());
@@ -437,11 +490,11 @@ unsafe extern "system" fn snip_proc(
             let areas = with(|o| {
                 let before = o.area();
                 (o.from, o.to) = (Some(at), at);
-                (before, o.area())
+                (o.border, before, o.area())
             });
-            if let Some((before, after)) = areas {
+            if let Some((border, before, after)) = areas {
                 SetCapture(hwnd);
-                changed(hwnd, before, after);
+                changed(hwnd, border, before, after);
             }
             LRESULT(0)
         }
@@ -451,11 +504,11 @@ unsafe extern "system" fn snip_proc(
                 hover(hwnd, o, at);
                 let before = o.area()?;
                 o.to = at;
-                Some((before, o.area()))
+                Some((o.border, before, o.area()))
             })
             .flatten();
-            if let Some((before, after)) = areas {
-                changed(hwnd, Some(before), after);
+            if let Some((border, before, after)) = areas {
+                changed(hwnd, border, Some(before), after);
             }
             LRESULT(0)
         }
@@ -470,11 +523,13 @@ unsafe extern "system" fn snip_proc(
                     return None;
                 }
                 o.from = None;
-                Some(area)
+                Some((o.border, area))
             })
             .flatten();
             let _ = ReleaseCapture();
-            changed(hwnd, slip, None);
+            if let Some((border, slip)) = slip {
+                changed(hwnd, border, Some(slip), None);
+            }
             LRESULT(0)
         }
         // Another window took the mouse: the drag's off.
@@ -482,10 +537,12 @@ unsafe extern "system" fn snip_proc(
             let dropped = with(|o| {
                 let area = o.area().filter(|_| !o.done);
                 o.from = None;
-                area
+                Some((o.border, area?))
             })
             .flatten();
-            changed(hwnd, dropped, None);
+            if let Some((border, dropped)) = dropped {
+                changed(hwnd, border, Some(dropped), None);
+            }
             LRESULT(0)
         }
         WM_RBUTTONUP => {
@@ -564,7 +621,7 @@ fn paint(o: &Overlay, hdc: HDC, r: RECT) {
             }
             let brush = CreateSolidBrush(o.accent);
             let mut frame = area;
-            for _ in 0..BORDER {
+            for _ in 0..o.border {
                 let _ = InflateRect(&mut frame, 1, 1);
                 FrameRect(o.back.dc, &frame, brush);
             }
@@ -581,5 +638,47 @@ fn paint(o: &Overlay, hdc: HDC, r: RECT) {
             r.top,
             SRCCOPY,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    thread_local! {
+        static SLOT: RefCell<Option<(HWND, u32)>> = const { RefCell::new(None) };
+    }
+
+    #[test]
+    fn pixel_bytes_are_checked() {
+        assert_eq!(pixel_bytes(2, 3), Some(24));
+        assert_eq!(pixel_bytes(0, 3), None);
+        assert_eq!(pixel_bytes(3, -1), None);
+        // Past i32, as 7680 by 4320 by 4 by 20 monitors would be.
+        assert_eq!(pixel_bytes(i32::MAX, 2), Some(i32::MAX as usize * 8));
+    }
+
+    #[test]
+    fn a_snip_dropped_late_leaves_the_next_ones_overlay() {
+        let (old, new) = (HWND(1 as _), HWND(2 as _));
+        assert!(matches!(put(&SLOT, old, 1), Ok(None)));
+        // `snip = Snip::open(..)` opens the new one before dropping the old.
+        assert!(matches!(put(&SLOT, new, 2), Ok(Some((_, 1)))));
+        assert_eq!(take_own(&SLOT, old), None);
+        assert_eq!(SLOT.with(|s| s.borrow().map(|(_, v)| v)), Some(2));
+        assert_eq!(take_own(&SLOT, new), Some(2));
+        assert_eq!(take_own(&SLOT, new), None);
+    }
+
+    #[test]
+    fn a_slot_in_use_is_left_alone() {
+        let hwnd = HWND(3 as _);
+        assert!(put(&SLOT, hwnd, 3).is_ok());
+        SLOT.with(|s| {
+            let _busy = s.borrow_mut();
+            assert!(matches!(put(&SLOT, hwnd, 4), Err(4)));
+            assert_eq!(take_own(&SLOT, hwnd), None);
+        });
+        assert_eq!(take_own(&SLOT, hwnd), Some(3));
     }
 }

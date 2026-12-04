@@ -33,7 +33,6 @@ pub(super) struct Captured {
 }
 
 pub(super) struct Looked {
-    pub(super) id: u64,
     pub(super) query: Query,
     pub(super) result: Lookup,
 }
@@ -63,7 +62,6 @@ pub(super) type Titles = Vec<(LangCode, String)>;
 /// What Wikipedia had for the titles, for the request they were asked
 /// with, or why it couldn't be asked.
 pub(super) struct Found {
-    pub(super) id: u64,
     pub(super) titles: Titles,
     pub(super) result: Result<Option<Article>, String>,
 }
@@ -110,7 +108,6 @@ pub(super) struct Reading {
 /// A result that wasn't found, or couldn't be looked up, and the word it
 /// was likely a typo of.
 pub(super) struct Corrected {
-    pub(super) id: u64,
     pub(super) place: Place,
     pub(super) word: String,
     pub(super) result: Lookup,
@@ -121,7 +118,6 @@ pub(super) struct Corrected {
 /// `anchor`, unless the card is open `in_place` already: nothing when
 /// which language it's in couldn't be told.
 pub(super) struct Glossed {
-    pub(super) id: u64,
     pub(super) anchor: Option<RECT>,
     pub(super) in_place: bool,
     pub(super) gloss: Option<Gloss>,
@@ -142,9 +138,8 @@ pub(super) struct Passage {
 /// A word, from one language into another.
 pub(super) type TranslationKey = (String, LangCode, LangCode);
 
-/// A translation, or why there's none, for the request it was asked with.
+/// A translation, or why there's none.
 pub(super) struct Translated {
-    pub(super) id: u64,
     pub(super) key: TranslationKey,
     pub(super) result: Result<Translation, String>,
 }
@@ -231,9 +226,9 @@ pub(super) enum Event {
     /// The capture is waiting for a copy of the selection, for the request.
     Copying(u64),
     Captured(Captured),
-    Looked(Looked),
-    Corrected(Corrected),
-    Glossed(Glossed),
+    /// What a card's request (by its id) was waiting on: it goes to that
+    /// card, pinned or not.
+    Card(u64, CardEvent),
     /// The words the search box suggests from, for the request it was
     /// opened with.
     Words(u64, offline::Words),
@@ -244,12 +239,6 @@ pub(super) enum Event {
     /// The dictionary of a language is in its place, and whether it had
     /// to be downloaded to be; or why it couldn't be.
     Installed(&'static str, Result<bool, String>),
-    Translated(Translated),
-    /// What Wikipedia had for the word.
-    Found(Found),
-    /// An article's picture, for the request it was fetched for, by its
-    /// address: nothing when it couldn't be fetched.
-    Picture(u64, String, Option<Vec<u8>>),
     /// The latest release, if it's newer, or why it couldn't be looked up.
     UpdateChecked(Result<Option<Release>, String>),
     /// The update was started, or why it couldn't be.
@@ -260,6 +249,20 @@ pub(super) enum Event {
     /// The voices installed, listed as asked when the voices wanted were
     /// the ones numbered so.
     Voices(u64, Voices),
+}
+
+/// What came for one card's request: always routed through
+/// [`Event::Card`], so none can miss a pinned card.
+pub(super) enum CardEvent {
+    Looked(Looked),
+    Corrected(Corrected),
+    Glossed(Glossed),
+    Translated(Translated),
+    /// What Wikipedia had for the word.
+    Found(Found),
+    /// An article's picture, by its address: nothing when it couldn't be
+    /// fetched.
+    Picture(String, Option<Vec<u8>>),
 }
 
 /// Which listing of the voices installed is wanted, and which is under way.
@@ -283,6 +286,11 @@ pub(super) struct Events {
 }
 
 impl Events {
+    /// Sends what came for the card that asked with request `id`.
+    pub(super) fn card(&self, id: u64, event: CardEvent) {
+        self.send(Event::Card(id, event));
+    }
+
     pub(super) fn send(&self, event: Event) {
         if self.tx.send(event).is_ok() {
             unsafe {

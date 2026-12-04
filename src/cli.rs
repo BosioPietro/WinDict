@@ -642,7 +642,11 @@ fn direction(
         }
         // Typed, as far as WinDict can tell: from the language most of its
         // words are in.
-        None => translate::typed(offline::detect(text).as_deref(), enabled, defaults),
+        None => translate::typed(
+            translate::detect(text, enabled).as_deref(),
+            enabled,
+            defaults,
+        ),
     };
     match (from, to) {
         (Some(from), Some(to)) => Direction {
@@ -1054,5 +1058,15 @@ mod tests {
         // Into what it was guessed to be in: from the other one.
         assert_eq!(way(None, Some("en")), ("it".into(), "en".into(), true));
         assert_eq!(way(None, Some("de")), ("en".into(), "de".into(), true));
+    }
+
+    #[test]
+    fn tells_a_passage_in_a_language_with_no_dictionary() {
+        let mut config = Config::default();
+        config.languages = vec!["en".into(), "it".into()];
+        (config.translate_from, config.translate_to) = ("en".into(), "it".into());
+        let text = "Le chien n'est pas ici et le chat n'est pas dans la maison.";
+        let d = direction(text, None, None, None, &config);
+        assert_eq!((d.from.as_str(), d.to.as_str(), d.sure), ("fr", "it", true));
     }
 }

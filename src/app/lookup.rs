@@ -71,21 +71,21 @@ impl App {
                 in_dictionaries: &in_dictionaries,
             };
             let result = online::lookup(&queries, written, detail);
-            events.send(Event::Looked(Looked {
-                id,
+            let looked = Looked {
                 query: online_key,
                 result,
-            }));
+            };
+            events.card(id, CardEvent::Looked(looked));
         });
     }
 
-    pub(super) fn on_result(&mut self, looked: Looked) {
+    pub(super) fn on_result(&mut self, id: u64, looked: Looked) {
         // Remember definite answers; retry failures (e.g. offline) next time.
         if !matches!(looked.result, Lookup::Failed(_)) {
             self.cache.put(looked.query.clone(), looked.result.clone());
         }
         let visible = self.visible_popup().is_some();
-        if looked.id != self.card.request || !visible {
+        if id != self.card.request || !visible {
             return;
         }
         match self.card.local.clone() {
@@ -168,7 +168,7 @@ impl App {
         let (id, events) = (self.card.request, self.events.clone());
         std::thread::spawn(move || {
             let result = wikipedia::find(&titles);
-            events.send(Event::Found(Found { id, titles, result }));
+            events.card(id, CardEvent::Found(Found { titles, result }));
         });
     }
 
@@ -206,14 +206,14 @@ impl App {
         }
     }
 
-    pub(super) fn on_found(&mut self, found: Found) {
+    pub(super) fn on_found(&mut self, id: u64, found: Found) {
         let answer = found.result.ok().map(|article| {
             let article = article.map(Rc::new);
             self.articles.put(found.titles, article.clone());
             article
         });
         let visible = self.visible_popup().is_some();
-        if found.id != self.card.request {
+        if id != self.card.request {
             return;
         }
         let Wiki::Asking(held) = &mut self.card.wiki else {
@@ -256,7 +256,7 @@ impl App {
                     let thumbnail = thumbnail.clone();
                     std::thread::spawn(move || {
                         let bytes = wikipedia::picture(&thumbnail);
-                        events.send(Event::Picture(id, thumbnail.url, bytes));
+                        events.card(id, CardEvent::Picture(thumbnail.url, bytes));
                     });
                     Picture::Coming
                 }
@@ -364,19 +364,19 @@ impl App {
         let (word, result) = (word.to_string(), result.clone());
         std::thread::spawn(move || {
             let correction = offline::Words::load().correct(&word).map(str::to_string);
-            events.send(Event::Corrected(Corrected {
-                id,
+            let corrected = Corrected {
                 place,
                 word,
                 result,
                 correction,
-            }));
+            };
+            events.card(id, CardEvent::Corrected(corrected));
         });
     }
 
-    pub(super) fn on_corrected(&mut self, c: Corrected) {
+    pub(super) fn on_corrected(&mut self, id: u64, c: Corrected) {
         let visible = self.visible_popup().is_some();
-        if c.id != self.card.request || (matches!(c.place, Place::Same(_)) && !visible) {
+        if id != self.card.request || (matches!(c.place, Place::Same(_)) && !visible) {
             return;
         }
         self.present_corrected(c.place, &c.word, &c.result, c.correction.as_deref());

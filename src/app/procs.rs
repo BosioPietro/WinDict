@@ -70,6 +70,12 @@ fn print_screen_snips() -> bool {
 
 /// Where `vk` is kept in a set of keys like [`SWALLOWED`]: which word, and
 /// the bit in it.
+/// What's kept of a card's pointer state when the pointer leaves the card
+/// `hwnd`: only another card's.
+fn left<T>(state: Option<(HWND, T)>, hwnd: HWND) -> Option<(HWND, T)> {
+    state.filter(|(card, _)| *card != hwnd)
+}
+
 fn key_bit(vk: u16) -> (usize, u64) {
     ((vk as usize / 64) % 4, 1u64 << (vk % 64))
 }
@@ -327,16 +333,18 @@ pub(super) unsafe extern "system" fn popup_proc(
             // Windows also sends one when the card changes under a pointer
             // that stays put: that mustn't pick the suggestion it lands on.
             let at = unsafe { GetMessagePos() };
-            if POINTER_AT.replace(Some(at)) == Some(at) {
+            if POINTER_AT.replace(Some((hwnd, at))) == Some((hwnd, at)) {
                 return LRESULT(0);
             }
             let (x, y) = win::lparam_point(lparam);
             card(&mut |app| app.hover_card(Some((x, y))));
             LRESULT(0)
         }
+        // Another card's state stays: the pointer may have left this one
+        // after going down in the next.
         WM_MOUSELEAVE => {
-            POINTER_AT.set(None);
-            PRESSED_IN.set(HWND::default());
+            POINTER_AT.set(left(POINTER_AT.get(), hwnd));
+            PRESSED_IN.set(PRESSED_IN.get().filter(|&card| card != hwnd));
             card(&mut |app| app.hover_card(None));
             LRESULT(0)
         }
@@ -357,7 +365,7 @@ pub(super) unsafe extern "system" fn popup_proc(
             if pressed {
                 unsafe { SetCapture(hwnd) };
             } else {
-                PRESSED_IN.set(hwnd);
+                PRESSED_IN.set(Some(hwnd));
             }
             LRESULT(0)
         }
@@ -369,7 +377,7 @@ pub(super) unsafe extern "system" fn popup_proc(
                     let _ = ReleaseCapture();
                 }
             }
-            let pressed_here = PRESSED_IN.replace(HWND::default()) == hwnd;
+            let pressed_here = PRESSED_IN.take() == Some(hwnd);
             if released.unwrap_or(pressed_here) {
                 post(WM_APP_CLICK, WPARAM(hwnd.0 as usize), lparam);
             }
@@ -841,6 +849,15 @@ pub(super) unsafe extern "system" fn focus_hook(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn leaving_a_card_forgets_only_its_own_pointer() {
+        let (a, b) = (HWND(1 as _), HWND(2 as _));
+        assert_eq!(super::left(Some((a, 7u32)), a), None);
+        // Card A's leave, after the pointer went down in card B, keeps B's.
+        assert_eq!(super::left(Some((b, 7u32)), a), Some((b, 7)));
+        assert_eq!(super::left(None::<(HWND, u32)>, a), None);
+    }
+
     use super::*;
 
     #[test]

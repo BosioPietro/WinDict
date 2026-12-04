@@ -90,10 +90,6 @@ pub fn gloss(
 /// dictionary installed. `prefer` wins a close call ("de la" is Spanish or
 /// French). Nothing when it's in none of them, or has too few of the words
 /// of any to tell.
-#[allow(
-    dead_code,
-    reason = "for `wd translate` and the card's translating to detect with"
-)]
 pub fn detect_language(text: &str, prefer: Option<&str>) -> Option<&'static str> {
     let preferred: Vec<LangCode> = prefer.map(LangCode::new).into_iter().collect();
     language_of(text, &preferred)

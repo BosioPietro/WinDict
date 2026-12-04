@@ -7,6 +7,8 @@ impl App {
     /// A task in the Jump List: the box to type in, for what `task` does,
     /// in the middle of the screen.
     pub(super) fn open_task(&mut self, task: Shortcut) {
+        // Not under the full-screen overlay of a scan under way.
+        self.cancel_scan();
         self.new_request();
         self.open_search(task, None);
     }
@@ -463,14 +465,37 @@ impl App {
 }
 
 /// Which way `text`, typed to be translated, goes: from the language it
-/// was `scanned` in, read off the screen, or else its words are in, among
-/// the dictionaries', as the `config` says.
+/// was `scanned` in, read off the screen, or else it seems to be in (see
+/// [`translate::detect`]), as the `config` says.
 fn typed_direction(
     text: &str,
     scanned: Option<&LangCode>,
     config: &Config,
 ) -> translate::Direction {
     let defaults = (config.translate_from.as_str(), config.translate_to.as_str());
-    let from = scanned.cloned().or_else(|| offline::detect(text));
+    let from = scanned
+        .cloned()
+        .or_else(|| translate::detect(text, &config.languages));
     translate::typed(from.as_deref(), &config.languages, defaults)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_passages_are_told_with_no_dictionary() {
+        let mut config = Config::default();
+        config.languages = vec!["en".into(), "it".into()];
+        (config.translate_from, config.translate_to) = ("en".into(), "it".into());
+        let text = "Der Hund ist nicht hier, und die Katze ist auch nicht da.";
+        let way = typed_direction(text, None, &config);
+        assert_eq!(
+            (way.from.as_str(), way.to.as_str(), way.sure),
+            ("de", "it", true)
+        );
+        // What it was scanned in still wins.
+        let way = typed_direction(text, Some(&"en".into()), &config);
+        assert_eq!((way.from.as_str(), way.to.as_str()), ("en", "it"));
+    }
 }

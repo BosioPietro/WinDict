@@ -61,7 +61,12 @@ impl App {
                 };
                 (Some(query), Translatable::of(&def).senses)
             }
-            _ => (None, Vec::new()),
+            // Not a word the dictionaries have: in the language it
+            // seems to be in, if that can be told.
+            _ => {
+                let language = translate::detect(&text, &self.config.languages);
+                (None, language.map(|l| (l, None)).into_iter().collect())
+            }
         };
         if !in_place {
             self.show_body(
@@ -197,18 +202,18 @@ impl App {
             let (word, from, to) = &key;
             let context = context.as_deref();
             let result = translate::online_or_offline(word, from, to, context, &email, online);
-            events.send(Event::Translated(Translated { id, key, result }));
+            events.card(id, CardEvent::Translated(Translated { key, result }));
         });
     }
 
-    pub(super) fn on_translated(&mut self, translated: Translated) {
+    pub(super) fn on_translated(&mut self, id: u64, translated: Translated) {
         // Remember translations; retry failures (e.g. offline) next time.
         if let Ok(translation) = &translated.result {
             self.translations
                 .put(translated.key.clone(), translation.clone());
         }
         let visible = self.visible_popup().is_some();
-        if translated.id != self.card.request || !visible {
+        if id != self.card.request || !visible {
             return;
         }
         let hwnd = self.card.hwnd();

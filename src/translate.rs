@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::dictionary::{percent_encode, same_word, tidy, NormalizeError, MAX_LOOKUP_CHARS};
+use crate::gloss;
 use crate::http;
 use crate::i18n::{fill, tr};
 use crate::lang::LangCode;
@@ -291,6 +292,40 @@ pub fn pick(found: &[&str], enabled: &[LangCode], default: (&str, &str)) -> Dire
     // In another language too, it could be from that one as well.
     let sure = !found.iter().any(|l| supported(l) && *l != from);
     Direction::new(from, other_than(from, default), sure)
+}
+
+/// The language `text`, typed or selected to be translated, is likeliest
+/// in, the first of the `preferred` winning a close call. A passage goes by
+/// the commonest words of all the languages translated between, so it's
+/// told with no dictionary installed, and then by the dictionaries in use;
+/// a single word, which those lists place only when it's common, by the
+/// dictionaries first.
+pub fn detect(text: &str, preferred: &[LangCode]) -> Option<LangCode> {
+    let prefer = preferred.first().map(LangCode::as_str);
+    detect_with(
+        text,
+        || offline::detect(text),
+        || gloss::detect_language(text, prefer).map(LangCode::new),
+    )
+}
+
+/// [`detect`], with what the dictionaries in use and the lists of
+/// commonest words tell.
+fn detect_with(
+    text: &str,
+    by_dictionaries: impl FnOnce() -> Option<LangCode>,
+    by_lists: impl FnOnce() -> Option<LangCode>,
+) -> Option<LangCode> {
+    let words = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().any(char::is_alphabetic))
+        .take(2)
+        .count();
+    if words > 1 {
+        by_lists().or_else(by_dictionaries)
+    } else {
+        by_dictionaries().or_else(by_lists)
+    }
 }
 
 /// Which way to translate text typed `from` a language, if that could be
@@ -899,6 +934,34 @@ fn split_context(translated: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_passages_by_lists_and_words_by_dictionaries() {
+        let none = || None;
+        let told = |text, dictionaries: Option<&str>, lists: Option<&str>| {
+            let by_dictionaries = || dictionaries.map(LangCode::new);
+            let by_lists = || lists.map(LangCode::new);
+            detect_with(text, by_dictionaries, by_lists).map(|l| l.to_string())
+        };
+        assert_eq!(told("Hund", Some("de"), Some("en")).as_deref(), Some("de"));
+        assert_eq!(told("Hund", None, Some("en")).as_deref(), Some("en"));
+        assert_eq!(
+            told("der Hund", Some("en"), Some("de")).as_deref(),
+            Some("de")
+        );
+        assert_eq!(told("der Hund", Some("en"), None).as_deref(), Some("en"));
+        let english = || Some(LangCode::new("en"));
+        assert_eq!(detect_with("1, 2", english, none).as_deref(), Some("en"));
+        assert_eq!(detect_with("", none, none), None);
+    }
+
+    #[test]
+    fn detects_a_passage_with_no_dictionary() {
+        let passage = "Der Hund ist nicht hier, und die Katze ist auch nicht da.";
+        assert_eq!(detect(passage, &[]).as_deref(), Some("de"));
+        let passage = "El perro no está aquí y el gato tampoco está en la casa.";
+        assert_eq!(detect(passage, &["it".into()]).as_deref(), Some("es"));
+    }
 
     #[test]
     fn picks_the_way_typed_text_goes() {

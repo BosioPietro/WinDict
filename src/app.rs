@@ -76,9 +76,9 @@ use procs::{
 };
 use recent::Recent;
 use state::{
-    Captured, Card, Corrected, Event, Events, Found, Glossed, Held, Installing, LanguagePair,
-    Languages, Looked, Passage, Place, Query, Reading, Search, Selected, Titles, Translatable,
-    Translated, Translating, TranslationKey, VoicesListing, Wiki,
+    Captured, Card, CardEvent, Corrected, Event, Events, Found, Glossed, Held, Installing,
+    LanguagePair, Languages, Looked, Passage, Place, Query, Reading, Search, Selected, Titles,
+    Translatable, Translated, Translating, TranslationKey, VoicesListing, Wiki,
 };
 
 /// The main window's class, which the update finds WinDict by.
@@ -388,11 +388,12 @@ thread_local! {
     static MISSED: RefCell<Vec<(u32, WPARAM, LPARAM)>> = const { RefCell::new(Vec::new()) };
     // When the card last appeared (win::now_ms), read by the focus hook.
     static SHOWN_AT: Cell<u64> = const { Cell::new(0) };
-    // Where the pointer last moved over the card, on screen (GetMessagePos).
-    static POINTER_AT: Cell<Option<u32>> = const { Cell::new(None) };
+    // The card the pointer last moved over, and where, on screen
+    // (GetMessagePos): each card leaving forgets only its own.
+    static POINTER_AT: Cell<Option<(HWND, u32)>> = const { Cell::new(None) };
     // The card the left button went down in, off the scrollbar: only there
     // does it coming up click.
-    static PRESSED_IN: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    static PRESSED_IN: Cell<Option<HWND>> = const { Cell::new(None) };
     // The settings window while it records a shortcut, read by the keyboard hook.
     static RECORDING_IN: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     // The keys the keyboard hook kept from Windows that are still down, by
@@ -1006,27 +1007,29 @@ impl App {
                 Event::Copying(id) => self.on_copying(id),
                 Event::Captured(captured) => self.on_selection(captured),
                 // The card waiting on it may be pinned.
-                Event::Looked(looked) => self.with_request(looked.id, |app| app.on_result(looked)),
-                Event::Corrected(c) => self.with_request(c.id, |app| app.on_corrected(c)),
-                Event::Found(found) => self.with_request(found.id, |app| app.on_found(found)),
-                Event::Picture(id, url, bytes) => {
-                    self.with_request(id, |app| app.on_picture(id, url, bytes))
-                }
-                Event::Glossed(glossed) => {
-                    self.with_request(glossed.id, |app| app.on_glossed(glossed))
-                }
+                Event::Card(id, event) => self.with_request(id, |app| app.on_card_event(id, event)),
                 Event::Words(id, words) => self.on_words(id, words),
                 Event::Scanned(id, result) => self.on_scanned(id, result),
                 Event::Installing(language, percent) => self.on_installing(language, percent),
                 Event::Installed(language, result) => self.on_installed(language, result),
-                Event::Translated(translated) => {
-                    self.with_request(translated.id, |app| app.on_translated(translated))
-                }
                 Event::UpdateChecked(result) => self.on_update_checked(result),
                 Event::Updated(result) => self.on_updated(result),
                 Event::UiAccess(error) => self.on_ui_access_failed(error),
                 Event::Voices(wanted, voices) => self.on_voices(wanted, voices),
             }
+        }
+    }
+
+    /// Hands what came for request `id` to the card, already swapped in as
+    /// the app's card if it's pinned.
+    fn on_card_event(&mut self, id: u64, event: CardEvent) {
+        match event {
+            CardEvent::Looked(looked) => self.on_result(id, looked),
+            CardEvent::Corrected(c) => self.on_corrected(id, c),
+            CardEvent::Found(found) => self.on_found(id, found),
+            CardEvent::Picture(url, bytes) => self.on_picture(id, url, bytes),
+            CardEvent::Glossed(glossed) => self.on_glossed(id, glossed),
+            CardEvent::Translated(translated) => self.on_translated(id, translated),
         }
     }
 
