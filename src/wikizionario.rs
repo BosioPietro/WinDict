@@ -230,8 +230,16 @@ fn plain(wikitext: &str, word: &str) -> String {
     strip_html(&text.replace("'''", "").replace("''", ""))
 }
 
+/// How deep links inside link labels are followed; deeper ones are left out,
+/// so a page nesting them without end can't overflow the stack.
+const MAX_LINK_DEPTH: usize = 8;
+
 /// A link's label; none for files and categories.
 fn link(inside: &str) -> String {
+    link_at(inside, 0)
+}
+
+fn link_at(inside: &str, depth: usize) -> String {
     let target = inside.split('|').next().unwrap_or("").trim();
     let namespace = target.split(':').next().unwrap_or("").to_lowercase();
     if target.contains(':')
@@ -240,7 +248,10 @@ fn link(inside: &str) -> String {
         return String::new();
     }
     match inside.split_once('|') {
-        Some((_, label)) => replace_spans(label, "[[", "]]", &link),
+        Some((_, label)) if depth < MAX_LINK_DEPTH => {
+            replace_spans(label, "[[", "]]", &|inner| link_at(inner, depth + 1))
+        }
+        Some((_, label)) => replace_spans(label, "[[", "]]", &|_| String::new()),
         None => target.split('#').next().unwrap_or("").to_string(),
     }
 }
@@ -276,23 +287,31 @@ fn replace_spans(text: &str, open: &str, close: &str, replace: &dyn Fn(&str) -> 
     while let Some(start) = rest.find(open) {
         out.push_str(&rest[..start]);
         let inside = &rest[start + open.len()..];
+        // The next `open` and `close` at or after `i` (`usize::MAX` for none),
+        // looked for again only once passed, so the scan stays linear.
+        let find =
+            |from: usize, pat: &str| inside[from..].find(pat).map_or(usize::MAX, |p| p + from);
         let (mut depth, mut i) = (1, 0);
+        let (mut next_open, mut next_close) = (find(0, open), find(0, close));
         let end = loop {
-            let next_open = inside[i..].find(open).map(|p| p + i);
-            let next_close = inside[i..].find(close).map(|p| p + i);
-            match (next_open, next_close) {
-                (Some(o), Some(c)) if o < c => {
-                    depth += 1;
-                    i = o + open.len();
+            if next_open < i {
+                next_open = find(i, open);
+            }
+            if next_close < i {
+                next_close = find(i, close);
+            }
+            if next_close == usize::MAX {
+                break None;
+            }
+            if next_open < next_close {
+                depth += 1;
+                i = next_open + open.len();
+            } else {
+                depth -= 1;
+                if depth == 0 {
+                    break Some(next_close);
                 }
-                (_, Some(c)) => {
-                    depth -= 1;
-                    if depth == 0 {
-                        break Some(c);
-                    }
-                    i = c + close.len();
-                }
-                (_, None) => break None,
+                i = next_close + close.len();
             }
         };
         match end {
@@ -393,5 +412,13 @@ mod tests {
             plain("a [[File:x.jpg|thumb|[[b]] c]] d {{unclosed", "w"),
             "a d"
         );
+    }
+
+    #[test]
+    fn stops_following_deeply_nested_links() {
+        assert_eq!(plain("[[a|x [[b|y [[c]]]]]]", "w"), "x y c");
+        let nested = format!("[[a|{}b{}]]", "[[a|".repeat(100_000), "]]".repeat(100_000));
+        assert_eq!(plain(&nested, "w"), "");
+        assert_eq!(link_targets(&nested).len(), 1);
     }
 }
