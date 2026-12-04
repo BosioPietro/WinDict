@@ -104,36 +104,86 @@ fn engines() -> Vec<OcrEngine> {
     engines
 }
 
-/// `picture` as Windows takes it to read, enlarged when it's small and cut
-/// down to what it reads at most.
+/// `picture` as Windows takes it to read, enlarged when it's small and
+/// shrunk to what it reads at most.
 fn bitmap(picture: &Picture) -> Result<SoftwareBitmap> {
     let most = OcrEngine::MaxImageDimension().unwrap_or(4096).max(1);
-    let (w, h) = (picture.width, picture.height);
-    let k = if w.max(h) < ENLARGE_BELOW && w.max(h) * 2 <= most {
-        2
-    } else {
-        1
+    let Some(scaled) = scale(picture, most) else {
+        return Err(windows::Win32::Foundation::E_INVALIDARG.into());
     };
-    let (out_w, out_h) = ((w * k).min(most), (h * k).min(most));
-    let mut pixels = Vec::with_capacity((out_w * out_h * 4) as usize);
-    for y in 0..out_h {
-        let row = &picture.pixels[((y / k) * w * 4) as usize..];
-        for x in 0..out_w {
-            let at = ((x / k) * 4) as usize;
-            pixels.extend_from_slice(&row[at..at + 3]);
-            // Opaque: what the screen showed has no alpha to speak of.
-            pixels.push(255);
-        }
-    }
     let writer = DataWriter::new()?;
-    writer.WriteBytes(&pixels)?;
+    writer.WriteBytes(&scaled.pixels)?;
     let buffer = writer.DetachBuffer()?;
     SoftwareBitmap::CreateCopyFromBuffer(
         &buffer,
         BitmapPixelFormat::Bgra8,
-        out_w as i32,
-        out_h as i32,
+        scaled.width as i32,
+        scaled.height as i32,
     )
+}
+
+/// `picture` at the size Windows reads it best, no more than `most` pixels
+/// either way: twice its size when it's small, shrunk keeping its shape
+/// when it's larger than that, each pixel the average of those it covers.
+/// None when it has no pixels, or fewer bytes than its size says.
+fn scale(picture: &Picture, most: u32) -> Option<Picture> {
+    let (w, h) = (picture.width, picture.height);
+    let most = most.max(1);
+    let longest = w.max(h);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let row_len = (w as usize).checked_mul(4)?;
+    let needed = row_len.checked_mul(h as usize)?;
+    if picture.pixels.len() < needed {
+        return None;
+    }
+    let (out_w, out_h) = if longest < ENLARGE_BELOW && longest.checked_mul(2)? <= most {
+        (w * 2, h * 2)
+    } else if longest > most {
+        // Shrunk so the longest side is `most`, the other in proportion.
+        let shrink = |n: u32| ((u64::from(n) * u64::from(most)) / u64::from(longest)).max(1) as u32;
+        (shrink(w), shrink(h))
+    } else {
+        (w, h)
+    };
+    let mut pixels = Vec::with_capacity(
+        (out_w as usize)
+            .checked_mul(out_h as usize)?
+            .checked_mul(4)?,
+    );
+    // The source pixels output pixel `o` of `out` covers, of `n`.
+    let span = |o: u32, out: u32, n: u32| {
+        let start = (u64::from(o) * u64::from(n) / u64::from(out)) as usize;
+        let end = (u64::from(o + 1) * u64::from(n) / u64::from(out)) as usize;
+        start..end.max(start + 1)
+    };
+    for oy in 0..out_h {
+        let ys = span(oy, out_h, h);
+        for ox in 0..out_w {
+            let xs = span(ox, out_w, w);
+            let mut sum = [0u64; 3];
+            let mut count = 0u64;
+            for y in ys.clone() {
+                let row = &picture.pixels[y * row_len..(y + 1) * row_len];
+                for x in xs.clone() {
+                    let px = &row[x * 4..x * 4 + 3];
+                    for (s, &b) in sum.iter_mut().zip(px) {
+                        *s += u64::from(b);
+                    }
+                    count += 1;
+                }
+            }
+            pixels.extend(sum.iter().map(|s| ((s + count / 2) / count) as u8));
+            // Opaque: what the screen showed has no alpha to speak of.
+            pixels.push(255);
+        }
+    }
+    Some(Picture {
+        pixels,
+        width: out_w,
+        height: out_h,
+    })
 }
 
 /// The text `engine` reads in `bitmap`, its lines run together.
@@ -369,5 +419,94 @@ mod tests {
         assert_eq!(supported_code("zh-Hans"), Some("zh-CN"));
         assert_eq!(supported_code("nb-NO"), Some("no"));
         assert_eq!(supported_code("xx"), None);
+    }
+
+    /// A picture `w` by `h` whose every pixel is `bgr`, its alpha 0.
+    fn plain(w: u32, h: u32, bgr: [u8; 3]) -> Picture {
+        let pixels = (0..w * h)
+            .flat_map(|_| [bgr[0], bgr[1], bgr[2], 0])
+            .collect();
+        Picture {
+            pixels,
+            width: w,
+            height: h,
+        }
+    }
+
+    #[test]
+    fn enlarges_small_pictures() {
+        // Two pixels side by side: black, then white.
+        let picture = Picture {
+            pixels: vec![0, 0, 0, 0, 255, 255, 255, 0],
+            width: 2,
+            height: 1,
+        };
+        let out = scale(&picture, 2600).unwrap();
+        assert_eq!((out.width, out.height), (4, 2));
+        let row = [
+            0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        ];
+        assert_eq!(out.pixels, [row, row].concat());
+    }
+
+    #[test]
+    fn keeps_mid_sized_pictures() {
+        let out = scale(&plain(1500, 800, [1, 2, 3]), 2600).unwrap();
+        assert_eq!((out.width, out.height), (1500, 800));
+        assert_eq!(&out.pixels[..4], &[1, 2, 3, 255]);
+        // Not enlarged when twice its size is more than Windows reads.
+        let out = scale(&plain(100, 50, [0; 3]), 150).unwrap();
+        assert_eq!((out.width, out.height), (100, 50));
+    }
+
+    #[test]
+    fn shrinks_large_pictures_whole() {
+        // An ultrawide snip: shrunk, not cut, keeping its shape.
+        let mut picture = plain(5200, 1000, [0; 3]);
+        // Its right half white, so a cut-off picture would come out black.
+        for y in 0..1000 {
+            for x in 2600..5200 {
+                let at = (y * 5200 + x) * 4;
+                picture.pixels[at..at + 3].copy_from_slice(&[255; 3]);
+            }
+        }
+        let out = scale(&picture, 2600).unwrap();
+        assert_eq!((out.width, out.height), (2600, 500));
+        assert_eq!(out.pixels.len(), 2600 * 500 * 4);
+        assert_eq!(&out.pixels[..4], &[0, 0, 0, 255]);
+        let last = out.pixels.len() - 4;
+        assert_eq!(&out.pixels[last..], &[255, 255, 255, 255]);
+        // A tall one too.
+        let out = scale(&plain(900, 7800, [9, 9, 9]), 2600).unwrap();
+        assert_eq!((out.width, out.height), (300, 2600));
+        assert!(out.pixels.chunks(4).all(|p| p == [9, 9, 9, 255]));
+    }
+
+    #[test]
+    fn averages_what_it_shrinks() {
+        // Black and white side by side, shrunk to one pixel: grey.
+        let picture = Picture {
+            pixels: vec![0, 0, 0, 0, 255, 255, 255, 0],
+            width: 2,
+            height: 1,
+        };
+        let out = scale(&picture, 1).unwrap();
+        assert_eq!((out.width, out.height), (1, 1));
+        assert_eq!(out.pixels, [128, 128, 128, 255]);
+    }
+
+    #[test]
+    fn refuses_bad_pictures() {
+        let mut short = plain(10, 10, [0; 3]);
+        short.pixels.pop();
+        assert!(scale(&short, 2600).is_none());
+        assert!(scale(&plain(0, 10, [0; 3]), 2600).is_none());
+        assert!(scale(&plain(10, 0, [0; 3]), 2600).is_none());
+        let huge = Picture {
+            pixels: Vec::new(),
+            width: u32::MAX,
+            height: u32::MAX,
+        };
+        assert!(scale(&huge, 2600).is_none());
     }
 }
