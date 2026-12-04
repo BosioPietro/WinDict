@@ -581,13 +581,18 @@ fn translation_language(given: &str) -> Result<LangCode, String> {
 
 /// A language to look words up in, given as its code or its name, like a
 /// language to translate into; a code WinDict doesn't know is taken as it
-/// is, for Wiktionary, if it looks like one ("grc", "zh-min-nan").
+/// is, for Wiktionary, if it looks like one ("grc", "zh-min-nan"). Chinese
+/// is "zh" there and on Wikipedia, not "zh-CN" as for translating.
 fn dictionary_language(given: &str) -> Result<LangCode, String> {
     let given = given.trim();
     let known = dicts::languages()
         .find(|(code, name)| code.eq_ignore_ascii_case(given) || name.eq_ignore_ascii_case(given))
         .map(|(code, _)| LangCode::new(code))
-        .or_else(|| translation_language(given).ok());
+        .or_else(|| translation_language(given).ok())
+        .map(|code| match code.as_str() {
+            "zh-CN" => LangCode::new("zh"),
+            _ => code,
+        });
     if let Some(code) = known {
         return Ok(code);
     }
@@ -719,6 +724,11 @@ mod tests {
         assert_eq!(dictionary("EN").unwrap(), "en");
         assert_eq!(dictionary("grc").unwrap(), "grc");
         assert_eq!(dictionary("zh-min-nan").unwrap(), "zh-min-nan");
+        // Wiktionary and Wikipedia call Chinese "zh".
+        assert_eq!(dictionary("Chinese").unwrap(), "zh");
+        assert_eq!(dictionary("zh-CN").unwrap(), "zh");
+        assert_eq!(dictionary("ZH-cn").unwrap(), "zh");
+        assert_eq!(dictionary("zh").unwrap(), "zh");
         assert!(dictionary("klingon").is_err());
         assert!(dictionary("").is_err());
     }

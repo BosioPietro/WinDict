@@ -36,9 +36,13 @@ const MAX_CONTEXT_CHARS: usize = 160;
 /// (see [`pieces`]), so this is as much as the card and the box to type in
 /// take, not what the services do.
 pub const MAX_PASSAGE_CHARS: usize = 5000;
-/// The most of a passage sent to a service at once: it goes in the URL,
-/// and MyMemory takes no more than 500 bytes.
+/// The most of a passage sent to a service at once, in characters: it
+/// goes in the URL.
 const PIECE_CHARS: usize = 500;
+/// The most MyMemory takes at once, in UTF-8 bytes: a piece of Russian or
+/// Chinese is up to twice or three times as many bytes as characters, so
+/// it goes in smaller pieces still.
+const MYMEMORY_BYTES: usize = 500;
 /// Joins the word and its definition, so the translation of one can be told
 /// from that of the other.
 const CONTEXT_SEPARATOR: &str = ": ";
@@ -283,7 +287,9 @@ pub fn pick(found: &[&str], enabled: &[LangCode], default: (&str, &str)) -> Dire
         .copied()
         .filter(|l| supported(l))
         .unwrap_or(default.0);
-    Direction::new(from, other_than(from, default), true)
+    // In another language too, it could be from that one as well.
+    let sure = !found.iter().any(|l| supported(l) && *l != from);
+    Direction::new(from, other_than(from, default), sure)
 }
 
 /// Which way to translate text typed `from` a language, if that could be
@@ -321,7 +327,7 @@ pub fn translate(
     context: Option<&str>,
     email: &str,
 ) -> Result<Translation, String> {
-    let pieces = pieces(text, PIECE_CHARS);
+    let pieces = pieces(text, PIECE_CHARS, Measure::Chars);
     if pieces.len() <= 1 {
         return translate_piece(text, from, to, context, email);
     }
@@ -343,10 +349,7 @@ pub fn translate(
     let mut source = None;
     for result in results {
         let piece = result?;
-        if !translated.is_empty() {
-            translated.push(' ');
-        }
-        translated.push_str(&piece.text);
+        join(&mut translated, &piece.text, to);
         source.get_or_insert(piece.source);
     }
     Ok(Translation {
@@ -355,6 +358,17 @@ pub fn translate(
         groups: Vec::new(),
         source: source.unwrap_or(GOOGLE),
     })
+}
+
+/// Adds `piece`, translated into `language`, to the rest of the
+/// `translated` text: after a space, but for Chinese and Japanese, which
+/// have none between sentences.
+fn join(translated: &mut String, piece: &str, language: &str) {
+    let spaced = !matches!(language.split('-').next(), Some("ja" | "zh"));
+    if spaced && !translated.is_empty() && !piece.is_empty() {
+        translated.push(' ');
+    }
+    translated.push_str(piece);
 }
 
 /// Translates `text` as [`translate`] does when `online`, and from the
@@ -389,28 +403,52 @@ fn translate_piece(
         .or_else(|e| or_next(e, || mymemory(text, from, to, context, email)))
 }
 
-/// `text` in pieces of at most `max` characters, each a run of whole
+/// What the pieces of a passage are measured in.
+#[derive(Clone, Copy, Debug)]
+enum Measure {
+    Chars,
+    /// UTF-8 bytes.
+    Bytes,
+}
+
+impl Measure {
+    fn of(self, text: &str) -> usize {
+        match self {
+            Measure::Chars => text.chars().count(),
+            Measure::Bytes => text.len(),
+        }
+    }
+
+    fn of_char(self, c: char) -> usize {
+        match self {
+            Measure::Chars => 1,
+            Measure::Bytes => c.len_utf8(),
+        }
+    }
+}
+
+/// `text` in pieces of at most `max` (in `measure`), each a run of whole
 /// sentences where it can be: a sentence longer than that is cut between
 /// its words, and a word longer still between its characters. Whole, when
 /// it fits.
-fn pieces(text: &str, max: usize) -> Vec<&str> {
+fn pieces(text: &str, max: usize, measure: Measure) -> Vec<&str> {
     let mut out = Vec::new();
     let mut piece: Option<Range<usize>> = None;
-    let mut chars = 0;
-    for unit in units(text, max) {
-        let len = text[unit.clone()].chars().count();
+    let mut size = 0;
+    for unit in units(text, max, measure) {
+        let len = measure.of(&text[unit.clone()]);
         match piece.as_mut() {
-            Some(piece) if chars + text[piece.end..unit.start].chars().count() + len <= max => {
-                chars += text[piece.end..unit.start].chars().count() + len;
+            Some(piece) if size + measure.of(&text[piece.end..unit.start]) + len <= max => {
+                size += measure.of(&text[piece.end..unit.start]) + len;
                 piece.end = unit.end;
             }
             Some(_) => {
                 out.push(&text[piece.replace(unit).unwrap()]);
-                chars = len;
+                size = len;
             }
             None => {
                 piece = Some(unit);
-                chars = len;
+                size = len;
             }
         }
     }
@@ -419,10 +457,10 @@ fn pieces(text: &str, max: usize) -> Vec<&str> {
 }
 
 /// What `text` is cut into for the pieces: its sentences, those longer
-/// than `max` characters cut into words, and those longer still into runs
-/// of `max` characters. Each is where it is in `text`.
-fn units(text: &str, max: usize) -> Vec<Range<usize>> {
-    let fits = |range: &Range<usize>| text[range.clone()].chars().count() <= max;
+/// than `max` cut into words, and those longer still into runs of
+/// characters no longer than `max`. Each is where it is in `text`.
+fn units(text: &str, max: usize, measure: Measure) -> Vec<Range<usize>> {
+    let fits = |range: &Range<usize>| measure.of(&text[range.clone()]) <= max;
     let mut out = Vec::new();
     for sentence in sentences(text) {
         if fits(&sentence) {
@@ -436,13 +474,14 @@ fn units(text: &str, max: usize) -> Vec<Range<usize>> {
             }
             let mut start = word.start;
             let mut n = 0;
-            for (i, _) in text[word.clone()].char_indices() {
-                if n == max {
+            for (i, c) in text[word.clone()].char_indices() {
+                let size = measure.of_char(c);
+                if n > 0 && n + size > max {
                     out.push(start..word.start + i);
                     start = word.start + i;
                     n = 0;
                 }
-                n += 1;
+                n += size;
             }
             out.push(start..word.end);
         }
@@ -506,13 +545,26 @@ fn trimmed(text: &str, range: Range<usize>) -> Option<Range<usize>> {
     Some(start..start + trimmed.len())
 }
 
-/// Asks the next service, unless there's no internet: then it couldn't
-/// answer either, and waiting for it to say so would only take longer.
+/// Asks the next service, unless the last couldn't be reached because
+/// there's no internet: then the next couldn't answer either, and waiting
+/// for it to say so would only take longer. One that answered, if only
+/// with an error or something unreadable, shows there's a way to the
+/// others.
 fn or_next(
     failed: String,
     next: impl FnOnce() -> Result<Translation, String>,
 ) -> Result<Translation, String> {
-    if http::offline() {
+    or_next_unless(failed, http::offline, next)
+}
+
+/// [`or_next`], told whether there's no internet by `offline`, asked only
+/// when the service couldn't be reached.
+fn or_next_unless(
+    failed: String,
+    offline: impl FnOnce() -> bool,
+    next: impl FnOnce() -> Result<Translation, String>,
+) -> Result<Translation, String> {
+    if failed == tr().translation_unreachable && offline() {
         return Err(failed);
     }
     next()
@@ -687,17 +739,46 @@ struct MyMemoryMatch {
     translation: String,
 }
 
+/// MyMemory, asked for `text` as [`mymemory_whole`] says, in pieces
+/// small enough for it when it's longer than it takes, one after another
+/// so as not to spend its allowance on a passage it can't finish.
+fn mymemory(
+    text: &str,
+    from: &LangCode,
+    to: &LangCode,
+    context: Option<&str>,
+    email: &str,
+) -> Result<Translation, String> {
+    if text.len() <= MYMEMORY_BYTES {
+        return mymemory_whole(text, from, to, context, email);
+    }
+    let mut translated = String::new();
+    for piece in pieces(text, MYMEMORY_BYTES, Measure::Bytes) {
+        let piece = mymemory_whole(piece, from, to, None, email)?;
+        join(&mut translated, &piece.text, to);
+    }
+    Ok(Translation {
+        text: translated,
+        context: None,
+        groups: Vec::new(),
+        source: MYMEMORY,
+    })
+}
+
 /// MyMemory, asked for `word` with its definition after it, when there's
 /// one, so that it translates the sense meant; else for the word alone,
 /// with the other translations it knows.
-fn mymemory(
+fn mymemory_whole(
     word: &str,
     from: &LangCode,
     to: &LangCode,
     context: Option<&str>,
     email: &str,
 ) -> Result<Translation, String> {
-    if let Some(context) = context.map(short_context).filter(|c| !c.is_empty()) {
+    // The word, the separator and the context together must fit.
+    let room = MYMEMORY_BYTES.saturating_sub(word.len() + CONTEXT_SEPARATOR.len());
+    let context = context.map(|c| short_context(c, room));
+    if let Some(context) = context.filter(|c| !c.is_empty()) {
         let query = format!("{word}{CONTEXT_SEPARATOR}{context}");
         let body = get(MYMEMORY_HOST, &mymemory_path(&query, from, to, email))?;
         let (text, _) = parse_mymemory(&body, &query)?;
@@ -789,24 +870,33 @@ fn parse_mymemory(body: &[u8], query: &str) -> Result<(String, Vec<String>), Str
 }
 
 /// The start of a definition, up to a word's end within
-/// [`MAX_CONTEXT_CHARS`], without anything that would read as the separator.
-fn short_context(definition: &str) -> String {
-    let flat = definition.replace(':', ",");
+/// [`MAX_CONTEXT_CHARS`] and `max_bytes` UTF-8 bytes, without anything
+/// that would read as the separator.
+fn short_context(definition: &str, max_bytes: usize) -> String {
+    let flat = definition.replace(':', ",").replace('\u{FF1A}', "\u{FF0C}");
     let flat = flat.trim();
-    if flat.chars().count() <= MAX_CONTEXT_CHARS {
+    let mut end = 0;
+    for (n, (i, c)) in flat.char_indices().enumerate() {
+        if n == MAX_CONTEXT_CHARS || i + c.len_utf8() > max_bytes {
+            break;
+        }
+        end = i + c.len_utf8();
+    }
+    if end == flat.len() {
         return flat.to_string();
     }
-    let cut: String = flat.chars().take(MAX_CONTEXT_CHARS).collect();
+    let cut = &flat[..end];
     match cut.rfind(' ') {
         Some(at) => cut[..at].trim_end_matches([',', ';']).to_string(),
-        None => cut,
+        None => cut.to_string(),
     }
 }
 
 /// The word's translation and its definition's, from the translation of the
-/// two joined by [`CONTEXT_SEPARATOR`].
+/// two joined by [`CONTEXT_SEPARATOR`], which Chinese and Japanese may give
+/// back as a full-width colon.
 fn split_context(translated: &str) -> Option<(String, String)> {
-    let (word, context) = translated.split_once(':')?;
+    let (word, context) = translated.split_once([':', '\u{FF1A}'])?;
     let (word, context) = (word.trim(), context.trim());
     // The word is short: a long "word" means the separator moved.
     let words = word.split_whitespace().count();
@@ -854,6 +944,7 @@ mod tests {
     #[test]
     fn cuts_passages_into_pieces() {
         // What fits goes whole.
+        let pieces = |text, max| super::pieces(text, max, Measure::Chars);
         assert_eq!(pieces("Hello, world!", 20), ["Hello, world!"]);
         assert_eq!(pieces("", 20), [""; 0]);
         // Whole sentences, as many as fit at a time.
@@ -885,6 +976,87 @@ mod tests {
         assert!(pieces.len() > 1);
         assert!(pieces.iter().all(|p| p.chars().count() <= PIECE_CHARS));
         assert_eq!(pieces.join(" "), long.trim());
+    }
+
+    #[test]
+    fn cuts_pieces_for_mymemory_by_bytes() {
+        let pieces = |text, max| super::pieces(text, max, Measure::Bytes);
+        // Two bytes a letter in Russian, three in Chinese: 500 characters
+        // are far more than MyMemory takes.
+        let russian = "Это предложение на русском языке. ".repeat(40);
+        let russian = russian.trim();
+        assert!(russian.chars().count() > MYMEMORY_BYTES / 2);
+        let cut = pieces(russian, MYMEMORY_BYTES);
+        assert!(cut.len() > 1);
+        assert!(cut.iter().all(|p| p.len() <= MYMEMORY_BYTES), "{cut:?}");
+        assert!(cut.iter().all(|p| p.ends_with('.')));
+        assert_eq!(cut.join(" "), russian);
+        let chinese = "今天天气很好，我们去公园散步吧。".repeat(30);
+        let cut = pieces(&chinese, MYMEMORY_BYTES);
+        assert!(cut.iter().all(|p| p.len() <= MYMEMORY_BYTES), "{cut:?}");
+        assert!(cut.iter().all(|p| p.ends_with('。')));
+        assert_eq!(cut.concat(), chinese);
+        // A run with no spaces is cut between characters, never within one.
+        let run = "字".repeat(400);
+        let cut = pieces(&run, MYMEMORY_BYTES);
+        assert_eq!(cut.len(), 3);
+        assert!(cut.iter().all(|p| p.len() <= MYMEMORY_BYTES));
+        assert_eq!(cut.concat(), run);
+        assert_eq!(pieces("ààà", 3), ["à", "à", "à"]);
+    }
+
+    #[test]
+    fn joins_pieces_as_the_language_writes() {
+        let joined = |pieces: &[&str], language| {
+            let mut out = String::new();
+            for piece in pieces {
+                join(&mut out, piece, language);
+            }
+            out
+        };
+        assert_eq!(joined(&["One.", "Two."], "en"), "One. Two.");
+        assert_eq!(joined(&["하나.", "둘."], "ko"), "하나. 둘.");
+        assert_eq!(joined(&["今日は。", "明日。"], "ja"), "今日は。明日。");
+        assert_eq!(joined(&["今天。", "明天。"], "zh-CN"), "今天。明天。");
+        assert_eq!(joined(&["", "One."], "en"), "One.");
+    }
+
+    #[test]
+    fn goes_on_to_the_next_service_unless_offline() {
+        let next = || {
+            Ok(Translation {
+                text: "next".into(),
+                context: None,
+                groups: Vec::new(),
+                source: MYMEMORY,
+            })
+        };
+        let unreachable = || tr().translation_unreachable.to_string();
+        // Couldn't be reached, and there's no internet: not worth asking.
+        let failed = or_next_unless(unreachable(), || true, next);
+        assert_eq!(failed.unwrap_err(), tr().translation_unreachable);
+        // Couldn't be reached, but the internet's there.
+        assert_eq!(
+            or_next_unless(unreachable(), || false, next).unwrap().text,
+            "next"
+        );
+        // It answered, so there's a way out, whatever Windows thinks.
+        for answered in [
+            tr().too_many_translations.to_string(),
+            fill(tr().translation_service_error, &[("code", &500)]),
+            tr().no_translation.to_string(),
+        ] {
+            let asked = std::cell::Cell::new(false);
+            let offline = || {
+                asked.set(true);
+                true
+            };
+            assert_eq!(
+                or_next_unless(answered, offline, next).unwrap().text,
+                "next"
+            );
+            assert!(!asked.get());
+        }
     }
 
     #[test]
@@ -981,15 +1153,37 @@ mod tests {
             Some(("incarnare".into(), "rappresentare in forma fisica".into()))
         );
         assert_eq!(split_context("incarnare rappresentare"), None);
+        // Chinese and Japanese give the separator back full-width.
+        assert_eq!(
+            split_context("体现\u{FF1A}以具体形式表现"),
+            Some(("体现".into(), "以具体形式表现".into()))
+        );
+        assert_eq!(
+            split_context("具現化する\u{FF1A} 物理的な形で表す"),
+            Some(("具現化する".into(), "物理的な形で表す".into()))
+        );
         assert_eq!(
             split_context("rappresentare in una forma molto fisica: x"),
             None
         );
-        assert_eq!(short_context("a: b"), "a, b");
+        assert_eq!(short_context("a: b", MYMEMORY_BYTES), "a, b");
+        assert_eq!(
+            short_context("甲\u{FF1A}乙", MYMEMORY_BYTES),
+            "甲\u{FF0C}乙"
+        );
         let long = "word ".repeat(60);
-        let short = short_context(&long);
+        let short = short_context(&long, MYMEMORY_BYTES);
         assert!(short.chars().count() <= MAX_CONTEXT_CHARS);
         assert!(short.ends_with("word"));
+        // Within the bytes left, never cutting a character in two.
+        let cyrillic = "слово ".repeat(40);
+        let short = short_context(&cyrillic, 100);
+        assert!(short.len() <= 100, "{short}");
+        assert!(short.ends_with("слово"));
+        let chinese = "很".repeat(MAX_CONTEXT_CHARS);
+        let short = short_context(&chinese, 100);
+        assert_eq!(short, "很".repeat(33));
+        assert_eq!(short_context("word", 0), "");
     }
 
     #[test]
@@ -1059,6 +1253,29 @@ mod tests {
                 sure: true
             }
         );
+        // Three languages, and the word in more than one: a guess too.
+        let three = [
+            LangCode::new("en"),
+            LangCode::new("it"),
+            LangCode::new("fr"),
+        ];
+        assert_eq!(
+            pick(&["it", "fr"], &three),
+            Direction {
+                from: "it".into(),
+                to: "fr".into(),
+                sure: false
+            }
+        );
+        assert_eq!(
+            pick(&["fr", "fr"], &three),
+            Direction {
+                from: "fr".into(),
+                to: "en".into(),
+                sure: true
+            }
+        );
+        assert!(pick(&["fr"], &three).sure);
     }
 
     #[test]

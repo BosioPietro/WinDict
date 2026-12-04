@@ -110,11 +110,26 @@ fn session() -> Result<&'static Handle, String> {
     }
 }
 
-/// Whether Windows knows of no way to the internet.
+/// Whether Windows knows of no way to the internet: only when it says
+/// there's no connection at all, or has no profile for one. Behind a VPN
+/// or a proxy it often reports only local or constrained access while the
+/// internet works fine, and asking can fail outright, as on a thread WinRT
+/// isn't set up on (`CO_E_NOTINITIALIZED`, which `wd`'s and the worker
+/// threads are), which is no sign of being offline either.
 pub fn offline() -> bool {
     let level = NetworkInformation::GetInternetConnectionProfile()
         .and_then(|profile| profile.GetNetworkConnectivityLevel());
-    !matches!(level, Ok(NetworkConnectivityLevel::InternetAccess))
+    says_offline(level)
+}
+
+/// Whether a connectivity level Windows gave, or failed to, is that of a
+/// machine without a connection. No profile at all comes as an error
+/// with no code, from the null Windows answers with.
+fn says_offline(level: windows::core::Result<NetworkConnectivityLevel>) -> bool {
+    match level {
+        Ok(level) => level == NetworkConnectivityLevel::None,
+        Err(e) => e.code().is_ok(),
+    }
 }
 
 /// Performs `GET https://{host}{path}` and returns the status code and body.
@@ -258,6 +273,23 @@ impl Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn is_offline_only_when_windows_says_so() {
+        use windows::Win32::Foundation::{CO_E_NOTINITIALIZED, E_FAIL};
+        assert!(says_offline(Ok(NetworkConnectivityLevel::None)));
+        // No internet profile: Windows answers with nothing.
+        assert!(says_offline(Err(windows::core::Error::empty())));
+        // VPNs and proxies are often taken for local or constrained access.
+        assert!(!says_offline(Ok(NetworkConnectivityLevel::LocalAccess)));
+        assert!(!says_offline(Ok(
+            NetworkConnectivityLevel::ConstrainedInternetAccess
+        )));
+        assert!(!says_offline(Ok(NetworkConnectivityLevel::InternetAccess)));
+        // Not knowing isn't being offline.
+        assert!(!says_offline(Err(CO_E_NOTINITIALIZED.into())));
+        assert!(!says_offline(Err(E_FAIL.into())));
+    }
 
     const fn secs(s: u64) -> Duration {
         Duration::from_secs(s)
