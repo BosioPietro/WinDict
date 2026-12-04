@@ -980,8 +980,20 @@ fn write_out(folder: &Path, installer: &[u8]) -> std::io::Result<PathBuf> {
 
 /// Runs the installer `exe` with `switches` and waits for it: it has the
 /// administrator rights this setup was started with. Returns its exit code.
+///
+/// Inno Setup unpacks itself, and runs what it unpacked, in %TEMP%: that's
+/// pointed at a folder inside `exe`'s, which [`work_folder`] made for
+/// administrators only (and which goes with it), not at the user's own.
 fn run_installer(exe: &Path, switches: &[OsString]) -> std::io::Result<u32> {
-    let status = Command::new(exe).args(switches).status()?;
+    let folder = exe.parent().ok_or(std::io::ErrorKind::NotFound)?;
+    // Inherits the folder's protection.
+    let temp = folder.join("temp");
+    std::fs::create_dir_all(&temp)?;
+    let status = Command::new(exe)
+        .args(switches)
+        .env("TEMP", &temp)
+        .env("TMP", &temp)
+        .status()?;
     // Inno Setup's exit codes are small and positive.
     Ok(status.code().map_or(1, |code| code as u32))
 }
