@@ -88,11 +88,11 @@ pub fn gloss(
                 .filter(|(code, _)| candidates.contains(code))
                 .filter_map(|(code, packed)| Some((code, unpack(packed, Some(DETECT_BYTES))?)))
                 .collect();
-            let lists: Vec<List> = heads
+            let lists: Vec<(&str, &str)> = heads
                 .iter()
-                .map(|(code, words)| List::new(code, words))
+                .map(|(code, words)| (*code, words.as_str()))
                 .collect();
-            let found = detect(text, &lists, preferred)?.language;
+            let found = detect(text, &lists, preferred)?;
             *candidates.iter().find(|code| **code == found)?
         }
     };
@@ -215,9 +215,10 @@ fn candidates(text: &str) -> Vec<&'static str> {
     }
 }
 
-/// The list of the language `text` is likeliest in: the one with the most
-/// of its words, the `preferred` languages first in a tie.
-fn detect<'a>(text: &str, lists: &'a [List], preferred: &[LangCode]) -> Option<&'a List<'a>> {
+/// The language `text` is likeliest in, of `lists`, each a language's code
+/// and words one to a line: the one with the most of its words, the
+/// `preferred` languages first in a tie.
+fn detect<'a>(text: &str, lists: &[(&'a str, &str)], preferred: &[LangCode]) -> Option<&'a str> {
     let words: Vec<&str> = tokens(text)
         .filter(|t| !t.has_digits)
         .map(|t| &text[t.range])
@@ -225,33 +226,56 @@ fn detect<'a>(text: &str, lists: &'a [List], preferred: &[LangCode]) -> Option<&
     if words.is_empty() {
         return None;
     }
-    let rank = |list: &List| {
-        let preference = preferred.iter().position(|p| p == list.language);
-        // Folded as each language does: Turkish "I" is "ı", not "i".
-        let known = words
-            .iter()
-            .filter(|w| list.has(&fold(w, list.language)))
-            .count();
-        (known, std::cmp::Reverse(preference.unwrap_or(usize::MAX)))
-    };
+    let ranks: Vec<_> = lists
+        .iter()
+        .map(|&(language, list)| {
+            let preference = preferred.iter().position(|p| p == language);
+            let known = known(&words, language, list);
+            (known, std::cmp::Reverse(preference.unwrap_or(usize::MAX)))
+        })
+        .collect();
     // The first of the most, as the lists are in the order of preference.
-    let best = lists.iter().rev().max_by_key(|l| rank(l))?;
-    let known = rank(best).0;
-    (known as f32 >= words.len() as f32 * MIN_KNOWN).then_some(best)
+    let best = (0..lists.len()).rev().max_by_key(|&i| ranks[i])?;
+    let known = ranks[best].0;
+    (known as f32 >= words.len() as f32 * MIN_KNOWN).then_some(lists[best].0)
+}
+
+/// How many of `words` are in `list`, a language's words one to a line:
+/// the passage's few words are looked for in it, rather than it all being
+/// put in a map for each language.
+fn known(words: &[&str], language: &str, list: &str) -> usize {
+    // Folded as each language does: Turkish "I" is "ı", not "i".
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for word in words {
+        *counts.entry(fold(word, language)).or_default() += 1;
+    }
+    let mut known = 0;
+    for line in list.split('\n') {
+        if counts.is_empty() {
+            break;
+        }
+        // Taken out once found, so a word listed twice counts once.
+        known += counts.remove(line).unwrap_or(0);
+    }
+    known
 }
 
 /// A language's common words, with how common each is: 0 is the commonest.
 struct List<'a> {
     language: &'a str,
     ranks: HashMap<&'a str, u32>,
-    /// The longest, in characters.
+    /// The longest, in characters, in Japanese and Chinese, which are cut
+    /// into words by it; 0 in the others.
     longest: usize,
 }
 
 impl<'a> List<'a> {
     fn new(language: &'a str, words: &'a str) -> List<'a> {
         let ranks: HashMap<&str, u32> = words.split('\n').zip(0..).collect();
-        let longest = ranks.keys().map(|w| w.chars().count()).max().unwrap_or(0);
+        let longest = match language {
+            "ja" | "zh-CN" => ranks.keys().map(|w| w.chars().count()).max().unwrap_or(0),
+            _ => 0,
+        };
         List {
             language,
             ranks,
@@ -710,12 +734,28 @@ mod tests {
             .filter(|(code, _)| ["tr", "en"].contains(code))
             .map(|(code, packed)| (code, unpack(packed, None).unwrap()))
             .collect();
-        let lists: Vec<List> = lists.iter().map(|(c, w)| List::new(c, w)).collect();
-        let tr = lists.iter().find(|l| l.language == "tr").unwrap();
-        assert!(tr.has("ılık") || tr.has("ısı"), "a word with ı");
+        let tr = lists.iter().find(|(c, _)| *c == "tr").unwrap();
+        let list = List::new(tr.0, &tr.1);
+        assert!(list.has("ılık") || list.has("ısı"), "a word with ı");
         let text = "IŞIK İSTANBUL ILIK ISI İYİ İKİ";
-        let found = detect(text, std::slice::from_ref(tr), &[]);
-        assert!(found.is_some(), "{text}");
+        let found = detect(text, &[(tr.0, tr.1.as_str())], &[]);
+        assert_eq!(found, Some("tr"), "{text}");
+    }
+
+    #[test]
+    fn counts_each_of_a_passages_words() {
+        let list = "the\nof\nand\nthe";
+        assert_eq!(known(&["The", "the", "cat", "OF"], "en", list), 3);
+        assert_eq!(known(&["cat"], "en", list), 0);
+        assert_eq!(known(&["ILIK", "ılık"], "tr", "ılık"), 2);
+        assert_eq!(known(&["ILIK"], "en", "ılık"), 0);
+    }
+
+    #[test]
+    fn measures_only_japanese_and_chinese_words() {
+        assert_eq!(List::new("en", "a\nlonger").longest, 0);
+        assert_eq!(List::new("ja", "人\n東京都").longest, 3);
+        assert_eq!(List::new("zh-CN", "我们\n中").longest, 2);
     }
 
     #[test]
