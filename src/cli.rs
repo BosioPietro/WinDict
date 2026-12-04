@@ -61,7 +61,8 @@ pub fn run() -> ExitCode {
     if let (Some(e), true) = (&config_error, answers) {
         message(tr().settings_not_loaded, e);
     }
-    let mut out = Printer::new();
+    // JSON is never styled, so the console is left as it is for it.
+    let mut out = Printer::new(!args.json);
     match args.command {
         Command::Help => help(),
         Command::Version => {

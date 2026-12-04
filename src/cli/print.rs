@@ -2,6 +2,7 @@
 //! console, as plain lines when it's piped or redirected, and what's being
 //! waited for on stderr meanwhile.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal, StdoutLock, Write};
 use std::ops::Range;
@@ -101,16 +102,19 @@ impl Drop for Printer {
 }
 
 impl Printer {
-    pub(super) fn new() -> Printer {
-        let console = unsafe { console() };
+    /// A printer that styles what it prints when `styles` are wanted, the
+    /// console shows them and `NO_COLOR` isn't set. The console's styles
+    /// are only turned on when they'll be used.
+    pub(super) fn new(styles: bool) -> Printer {
+        // https://no-color.org
+        let styles = styles && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
+        let console = unsafe { console(styles) };
         let restore = console.and_then(|c| c.restore);
         let (styled, columns) = console.map_or((false, usize::MAX), |c| {
             // A column spare: the console moves to the next line once the
             // last is written.
             (c.styled, c.columns.saturating_sub(1).min(MAX_COLUMNS))
         });
-        // https://no-color.org
-        let styled = styled && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
         Printer {
             out: io::stdout().lock(),
             styled,
@@ -317,23 +321,35 @@ struct Console {
     restore: Option<(HANDLE, CONSOLE_MODE)>,
 }
 
-/// The console stdout writes to, its styles turned on if they're off;
-/// nothing when stdout isn't a console.
-unsafe fn console() -> Option<Console> {
+/// The console stdout writes to, its styles turned on if they're off and
+/// `styles` are wanted; nothing when stdout isn't a console.
+unsafe fn console(styles: bool) -> Option<Console> {
     let handle = GetStdHandle(STD_OUTPUT_HANDLE).ok()?;
     let mut mode = CONSOLE_MODE::default();
     GetConsoleMode(handle, &mut mode).ok()?;
-    let on = mode.contains(ENABLE_VIRTUAL_TERMINAL_PROCESSING);
-    let turned_on =
-        !on && SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING).is_ok();
     let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
     GetConsoleScreenBufferInfo(handle, &mut info).ok()?;
     let columns = info.srWindow.Right - info.srWindow.Left + 1;
+    let on = mode.contains(ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+    let turned_on =
+        styles && !on && SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING).is_ok();
     Some(Console {
-        styled: on || turned_on,
+        styled: styles && (on || turned_on),
         columns: columns.max(0) as usize,
         restore: turned_on.then_some((handle, mode)),
     })
+}
+
+/// `text` without the control characters in it (C0 but for line breaks,
+/// DEL and C1, CSI among them), so what dictionaries, translators and
+/// `.wdict` files send can't move the cursor, retitle the window or
+/// otherwise drive the terminal it's printed to.
+fn clean(text: &str) -> Cow<'_, str> {
+    let unsafe_char = |c: char| c.is_control() && c != '\n';
+    match text.contains(unsafe_char) {
+        true => text.chars().filter(|&c| !unsafe_char(c)).collect(),
+        false => Cow::Borrowed(text),
+    }
 }
 
 /// `spans` as a paragraph of lines at most `columns` wide, broken between
@@ -355,12 +371,19 @@ fn wrap(
             out.push_str(text);
         }
     };
+    let lead_text = clean(lead.1);
+    let lead = (lead.0, &*lead_text);
     let mut out = " ".repeat(margin);
     paint(&mut out, lead);
     let mut column = margin + lead.1.chars().count();
     let mut start = true;
     for &(style, text) in spans {
         for word in text.split_whitespace() {
+            let word = clean(word);
+            if word.is_empty() {
+                continue;
+            }
+            let word = &*word;
             let width = word.chars().count();
             if start {
                 let to = indent.max(column + usize::from(!lead.1.is_empty()));
@@ -389,7 +412,7 @@ fn mark(text: &str, marked: &[Range<usize>], columns: usize, styled: bool) -> St
     let (mut start, mut column) = (0, 0);
     for word in text.split(' ') {
         let end = start + word.len();
-        let width = word.chars().count();
+        let width = clean(word).chars().count();
         if column > 0 && column + 1 + width > columns {
             out.push('\n');
             column = 0;
@@ -401,21 +424,17 @@ fn mark(text: &str, marked: &[Range<usize>], columns: usize, styled: bool) -> St
         let mut at = start;
         for range in marked.iter().filter(|r| r.start < end && r.end > start) {
             let (from, to) = (range.start.max(start), range.end.min(end));
-            out.push_str(&text[at..from]);
+            out.push_str(&clean(&text[at..from]));
+            let part = clean(&text[from..to]);
             match styled {
                 true => {
-                    let _ = write!(
-                        out,
-                        "\x1b[{}m{}\x1b[0m",
-                        Style::Marked.sgr(),
-                        &text[from..to]
-                    );
+                    let _ = write!(out, "\x1b[{}m{part}\x1b[0m", Style::Marked.sgr());
                 }
-                false => out.push_str(&text[from..to]),
+                false => out.push_str(&part),
             }
             at = to;
         }
-        out.push_str(&text[at..end]);
+        out.push_str(&clean(&text[at..end]));
         column += width;
         start = end + 1;
     }
@@ -477,5 +496,51 @@ mod tests {
             true,
         );
         assert_eq!(styled, "\x1b[1mrun\x1b[0m x");
+    }
+
+    #[test]
+    fn cleans_control_characters() {
+        // Accents, CJK, emoji and line breaks are kept as they are.
+        let fine = "caffè ç ß 日本語 😀\nnext";
+        assert!(matches!(clean(fine), Cow::Borrowed(_)));
+        assert_eq!(clean(fine), fine);
+        // CSI, OSC (window title, hyperlink), C1 CSI, bell, DEL, CR.
+        assert_eq!(clean("\x1b[2J\x1b[31mred"), "[2J[31mred");
+        assert_eq!(clean("\x1b]0;pwned\x07title"), "]0;pwnedtitle");
+        assert_eq!(clean("\x1b]8;;http://x\x1b\\link"), "]8;;http://x\\link");
+        assert_eq!(clean("\u{9b}31m\u{85}\u{9f}a\x7fb\rc\td"), "31mabcd");
+    }
+
+    #[test]
+    // `&[2..7]` is one word's range, not the numbers from 2 to 7.
+    #[allow(clippy::single_range_in_vec_init)]
+    fn prints_no_escapes_from_text() {
+        let evil = "\x1b]0;pwned\x07caffè \x1b[2J\u{9b}31m日本";
+        for styled in [false, true] {
+            let spans = [(Style::Plain, evil)];
+            let lead = (Style::Plain, "\x1b[5m1.");
+            let text = wrap(0, lead, 0, &spans, 80, styled);
+            assert_eq!(text, "[5m1. ]0;pwnedcaffè [2J31m日本");
+            let text = wrap(
+                0,
+                (Style::Plain, ""),
+                0,
+                &[(Style::Strong, evil)],
+                80,
+                styled,
+            );
+            let expected = match styled {
+                true => "\x1b[1m]0;pwnedcaffè\x1b[0m \x1b[1m[2J31m日本\x1b[0m",
+                false => "]0;pwnedcaffè [2J31m日本",
+            };
+            assert_eq!(text, expected);
+        }
+        // Only the passage's own escapes go; the marks' are still there.
+        let passage = "a \x1b[2Jb\u{9b} c";
+        assert_eq!(
+            mark(passage, &[2..7], 80, true),
+            "a \x1b[4;36m[2Jb\x1b[0m c"
+        );
+        assert_eq!(mark(passage, &[], 80, false), "a [2Jb c");
     }
 }
