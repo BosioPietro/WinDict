@@ -54,6 +54,8 @@ use crate::win::{self, Window};
 
 /// What the window's timer for the dots after "Waiting for Windows" is.
 pub use metrics::TIMER_DOTS;
+/// What the window's timer for taking away the faded-out view is.
+pub use metrics::TIMER_GONE;
 use metrics::*;
 use model::*;
 pub use model::{Change, Values};

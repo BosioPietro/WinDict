@@ -24,17 +24,15 @@ impl Settings {
     /// current state at rest. With `crossfade`, the old view fades out as
     /// the new one fades in; otherwise it goes at once.
     pub(super) fn replace_view(&mut self, crossfade: bool) -> Result<()> {
+        self.drop_fading()?;
         let children = self.frame.card.Children()?;
-        if let Some(old) = self.fading.take() {
-            self.release_list()?;
-            children.Remove(&old)?;
-        }
         let view = self.build()?;
         if let Some(old) = self.view.replace(view) {
             if crossfade {
                 let anim = &self.anim;
                 anim.scalar(&old.content, "Opacity", 0.0, THEME_MS, 0, &anim.fade)?;
                 self.fading = Some(old.content);
+                win::set_timer(self.hwnd, TIMER_GONE, GONE_MS);
             } else {
                 self.release_list()?;
                 children.Remove(&old.content)?;
@@ -56,11 +54,8 @@ impl Settings {
     /// resizes, and the old view fades away over the new one, so that what
     /// stayed the same stays put.
     pub(super) fn slide_view(&mut self) -> Result<()> {
+        self.drop_fading()?;
         let children = self.frame.card.Children()?;
-        if let Some(old) = self.fading.take() {
-            self.release_list()?;
-            children.Remove(&old)?;
-        }
         let view = self.build()?;
         let old = self.view.replace(view);
         self.restore()?;
@@ -86,6 +81,18 @@ impl Settings {
             &anim.decelerate,
         )?;
         self.fading = Some(old.content);
+        win::set_timer(self.hwnd, TIMER_GONE, GONE_MS);
+        Ok(())
+    }
+
+    /// Takes away the view that faded out, with all it drew, once it's
+    /// gone from sight or a newer view replaces it.
+    pub fn drop_fading(&mut self) -> Result<()> {
+        win::kill_timer(self.hwnd, TIMER_GONE);
+        if let Some(old) = self.fading.take() {
+            self.release_list()?;
+            self.frame.card.Children()?.Remove(&old)?;
+        }
         Ok(())
     }
 

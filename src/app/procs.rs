@@ -497,6 +497,15 @@ pub(super) unsafe extern "system" fn settings_proc(
             with_app(|app| app.in_settings(|s| s.step_dots().map(|_| None)));
             LRESULT(0)
         }
+        // The old view has faded away, even if the window was hidden since.
+        WM_TIMER if wparam.0 == crate::settings::TIMER_GONE => {
+            with_app(|app| {
+                if let Some(s) = app.settings.as_mut() {
+                    let _ = s.drop_fading();
+                }
+            });
+            LRESULT(0)
+        }
         WM_TIMER => {
             with_app(|app| app.in_settings(|s| s.settle().map(|_| None)));
             LRESULT(0)

@@ -26,6 +26,9 @@ pub struct Tray {
     /// Notifications' icon: with `NIIF_LARGE_ICON`, Windows refuses any
     /// smaller than `SM_CXICON`.
     large_icon: HICON,
+    /// Those of the two loaded for the tray alone, to destroy with it: not
+    /// the system's shared stand-in.
+    owned: Vec<HICON>,
     /// The icon with a dot on it, while there's an update.
     badged: Option<HICON>,
     /// Shown over the icon, kept to show again once Explorer restarts.
@@ -60,15 +63,17 @@ impl Tray {
                 GetSystemMetrics(cy),
                 LR_DEFAULTCOLOR,
             )
+            .ok()
             .map(|h| HICON(h.0))
-            .or_else(|_| LoadIconW(None, IDI_APPLICATION))
-            .unwrap_or_default()
         };
+        let shared = || unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default();
+        let (icon, large_icon) = (load(SM_CXSMICON, SM_CYSMICON), load(SM_CXICON, SM_CYICON));
         let tray = Tray {
             hwnd,
             callback,
-            icon: load(SM_CXSMICON, SM_CYSMICON),
-            large_icon: load(SM_CXICON, SM_CYICON),
+            icon: icon.unwrap_or_else(shared),
+            large_icon: large_icon.unwrap_or_else(shared),
+            owned: icon.into_iter().chain(large_icon).collect(),
             badged: None,
             tip: "WinDict".into(),
         };
@@ -150,6 +155,17 @@ impl Tray {
     }
 }
 
+impl Drop for Tray {
+    fn drop(&mut self) {
+        let badged = self.badged.take();
+        for icon in self.owned.drain(..).chain(badged) {
+            unsafe {
+                let _ = DestroyIcon(icon);
+            }
+        }
+    }
+}
+
 /// A copy of `icon` with a dot of `color` in its top right corner.
 unsafe fn badged(icon: HICON, color: (u8, u8, u8)) -> Option<HICON> {
     let mut info = ICONINFO::default();
@@ -203,6 +219,10 @@ unsafe fn badged(icon: HICON, color: (u8, u8, u8)) -> Option<HICON> {
     // words; without bits to start from, it would hold whatever was there.
     let clear = vec![0u8; ((w + 15) / 16 * 2 * h) as usize];
     let mask = CreateBitmap(w, h, 1, 1, Some(clear.as_ptr().cast()));
+    if mask.is_invalid() {
+        let _ = DeleteObject(dib.into());
+        return None;
+    }
     let badged = CreateIconIndirect(&ICONINFO {
         fIcon: TRUE,
         hbmMask: mask,

@@ -138,6 +138,10 @@ pub(super) const SETTLE_MS: u32 = ui::RESIZE_MS as u32 + 60;
 pub(super) const TIMER_SETTLE: usize = 1;
 /// The next of the dots after "Waiting for Windows".
 pub const TIMER_DOTS: usize = 2;
+/// The old view has faded away: it can go.
+pub const TIMER_GONE: usize = 3;
+/// Once the slower of the two fades is over.
+pub(super) const GONE_MS: u32 = THEME_MS as u32 + 60;
 pub(super) const BREATHE_MS: u64 = 1600;
 
 // Segoe Fluent Icons and Segoe MDL2 Assets.
