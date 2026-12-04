@@ -140,6 +140,33 @@ function ConvertTo-Version([string]$Tag) {
     return $null
 }
 
+# The processor the executable at $Path was built for: the Machine field of
+# its PE header, such as 0x8664 for x64 and 0xAA64 for ARM64.
+function Get-PeMachine([string]$Path) {
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+        $reader = [IO.BinaryReader]::new($stream)
+        if ($stream.Length -lt 0x40 -or $reader.ReadUInt16() -ne 0x5A4D) { throw "$Path isn't an executable" }
+        $stream.Position = 0x3C
+        $header = $reader.ReadUInt32()
+        if ($header -gt $stream.Length - 6) { throw "$Path isn't an executable" }
+        $stream.Position = $header
+        if ($reader.ReadUInt32() -ne 0x4550) { throw "$Path isn't an executable" }
+        return [int]$reader.ReadUInt16()
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+# What a release's files for $Machine are marked with, before "-setup.exe".
+function Get-ArchMark([int]$Machine) {
+    switch ($Machine) {
+        0x8664 { return '' }
+        0xAA64 { return '-arm64' }
+        default { throw "WinDict was built for a processor no release is for ($('0x{0:X4}' -f $Machine))" }
+    }
+}
+
 # Downloads $Url to $Path, which must be $Size bytes, all of it within
 # $Within: stops as soon as it's bigger, slower or redirected off HTTPS.
 function Save-Download([string]$Url, [string]$Path, [long]$Size, [TimeSpan]$Within) {
@@ -190,9 +217,12 @@ try {
         Write-Log "WinDict $installed is up to date (latest is $tag)"
         return
     }
-    # The setup built for this PC's processor: the ARM one is marked, the
-    # x64 one, which came first, isn't.
-    $mark = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { '-arm64' } else { '' }
+    # The setup built for the processor the installed WinDict was built for,
+    # as src/update.rs picks it: the ARM one is marked, the x64 one, which
+    # came first, isn't. Read from WinDict.exe itself, not from
+    # PROCESSOR_ARCHITECTURE, which says x64 under emulation on ARM and
+    # which the user can set.
+    $mark = Get-ArchMark (Get-PeMachine (Join-Path $PSScriptRoot 'WinDict.exe'))
     $name = "WinDict-$tag$mark-setup.exe"
     $asset = $release.assets | Where-Object name -CEQ $name | Select-Object -First 1
     if (-not $asset) { throw "Release $tag has no $name" }

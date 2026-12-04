@@ -45,10 +45,23 @@ pub fn launcher() -> Option<PathBuf> {
 }
 
 /// Whether `a` and `b` name the same place, as Windows reads them: case
-/// aside, and a trailing backslash too.
+/// aside, forward slashes as backslashes, an extended-length `\\?\` prefix
+/// and a trailing backslash too.
 pub fn same_path(a: &Path, b: &Path) -> bool {
-    let (a, b) = (a.to_string_lossy(), b.to_string_lossy());
-    a.trim_end_matches('\\').to_lowercase() == b.trim_end_matches('\\').to_lowercase()
+    comparable(a) == comparable(b)
+}
+
+/// `path` written one way only, for `same_path`.
+fn comparable(path: &Path) -> String {
+    let path = path.to_string_lossy().replace('/', "\\");
+    let path = if let Some(share) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{share}")
+    } else if let Some(local) = path.strip_prefix(r"\\?\") {
+        local.to_owned()
+    } else {
+        path
+    };
+    path.trim_end_matches('\\').to_lowercase()
 }
 
 /// Whether `path` names a WinDict executable: this one, or another version
@@ -172,4 +185,40 @@ fn read_dword(name: PCWSTR) -> Option<u32> {
 
 fn read_string(name: PCWSTR) -> Option<String> {
     win::reg_string(HKEY_LOCAL_MACHINE, KEY, name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn same(a: &str, b: &str) -> bool {
+        same_path(Path::new(a), Path::new(b))
+    }
+
+    #[test]
+    fn same_path_reads_paths_as_windows_does() {
+        let dir = r"C:\Program Files\WinDict";
+        assert!(same(dir, dir));
+        assert!(same(dir, r"c:\program files\windict"));
+        assert!(same(dir, r"C:\Program Files\WinDict\"));
+        assert!(same(dir, "C:/Program Files/WinDict"));
+        assert!(same(dir, "C:/Program Files/WinDict/"));
+        assert!(same(dir, r"\\?\C:\Program Files\WinDict"));
+        assert!(same(r"\\?\c:\program files\windict\", dir));
+        assert!(same(
+            r"\\server\share\WinDict",
+            r"\\?\UNC\server\share\WinDict"
+        ));
+        assert!(same(r"\\server\share\WinDict", "//server/share/WinDict"));
+    }
+
+    #[test]
+    fn same_path_tells_places_apart() {
+        let dir = r"C:\Program Files\WinDict";
+        assert!(!same(dir, r"C:\Program Files\WinDict2"));
+        assert!(!same(dir, r"C:\Program Files"));
+        assert!(!same(dir, r"D:\Program Files\WinDict"));
+        assert!(!same(dir, r"\\?\D:\Program Files\WinDict"));
+        assert!(!same(r"\\server\share", r"\\?\server\share"));
+    }
 }

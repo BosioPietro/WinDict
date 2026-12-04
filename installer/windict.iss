@@ -94,7 +94,7 @@ Type: dirifempty; Name: "{app}"
 ; How WinDict tells it's the installed copy. uiaccess.ps1 adds UIAccess here.
 Root: HKLM; Subkey: "Software\WinDict"; ValueType: string; ValueName: "InstallDir"; ValueData: "{app}"; Flags: uninsdeletekey
 ; So wd can be run from any folder. Uninstalling takes it off (RemovePath).
-Root: HKLM; Subkey: "{#EnvironmentKey}"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Check: NeedsAddPath
+Root: HKLM; Subkey: "{#EnvironmentKey}"; ValueType: expandsz; ValueName: "Path"; ValueData: "{code:AddedPath}"; Check: NeedsAddPath
 
 [Icons]
 ; The ID WinDict gives itself (src/jumplist.rs), so its Jump List's tasks
@@ -108,6 +108,9 @@ Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""{app}\update.ps1"" -Register"; Flags: runhidden; Check: IsProtectedDir
 ; Through Explorer, so WinDict runs as the user, not elevated like Setup.
 Filename: "{win}\explorer.exe"; Parameters: """{app}\WinDict.exe"""; Description: "{cm:LaunchProgram,WinDict}"; Flags: postinstall nowait skipifsilent
+; Silent, as update.ps1 and the setup people download (src/setup.rs) run it:
+; WinDict comes back if it was running. The setup's own "Open" button may
+; start it once more, which exits at once as one is running (src/lib.rs).
 Filename: "{win}\explorer.exe"; Parameters: """{app}\WinDict.exe"""; Flags: nowait skipifnotsilent; Check: WasRunning
 
 [Code]
@@ -150,7 +153,10 @@ begin
 end;
 
 { Stops the WinDict installed here, so its files can be replaced, but not
-  a copy run from elsewhere; returns whether it ran. }
+  a copy run from elsewhere; returns whether it ran. A wd installed here
+  is stopped too, as it holds wd.exe while it reads what's piped to it:
+  a silent update would otherwise fail to replace it. It doesn't count as
+  WinDict running, which is started again if it was. }
 function StopWinDict: Boolean;
 var
   Code: Integer;
@@ -158,15 +164,16 @@ var
 begin
   Dir := ExpandConstant('{app}\');
   StringChangeEx(Dir, '''', '''''', True);
-  { The command exits with 0 when it stopped something, 1 when nothing ran.
+  { The command exits with 0 when it stopped WinDict, 1 when it didn't run.
     It runs elevated, so it uses only .NET and PowerShell's built-in
     cmdlets: one like Get-Process would load its module from the folders
     in PSModulePath, which the user can change. }
   Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-    '-NoProfile -NonInteractive -Command "$p = @(''WinDict'', ''WinDict-uiaccess'' | ' +
-      'ForEach-Object { [Diagnostics.Process]::GetProcessesByName($_) } | ' +
+    '-NoProfile -NonInteractive -Command "function Find($n) { ' +
+      '[Diagnostics.Process]::GetProcessesByName($n) | ' +
       'Where-Object { $_.Path -and $_.Path.StartsWith(''' + Dir + ''', ' +
-      '''OrdinalIgnoreCase'') }); $p | ForEach-Object { try { $_.Kill(); ' +
+      '''OrdinalIgnoreCase'') } }; $p = @(''WinDict'', ''WinDict-uiaccess'' | ' +
+      'ForEach-Object { Find $_ }); $p + @(Find ''wd'') | ForEach-Object { try { $_.Kill(); ' +
       '[void]$_.WaitForExit(5000) } catch {} }; if ($p) { exit 0 } else { exit 1 }"',
     '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
   if Result then
@@ -185,16 +192,37 @@ begin
   Result := '';
 end;
 
-{ Whether the folder WinDict is in isn't on the PATH yet. }
+{ Whether the folder WinDict is in isn't on the PATH yet, written with a
+  trailing backslash or without. }
 function NeedsAddPath: Boolean;
 var
   Paths: String;
 begin
   if RegQueryStringValue(HKLM, '{#EnvironmentKey}', 'Path', Paths) then
-    Result := Pos(';' + Lowercase(ExpandConstant('{app}')) + ';',
-      ';' + Lowercase(Paths) + ';') = 0
+  begin
+    Paths := ';' + Lowercase(Paths) + ';';
+    StringChangeEx(Paths, '\;', ';', True);
+    Result := Pos(';' + Lowercase(RemoveBackslashUnlessRoot(ExpandConstant('{app}'))) + ';',
+      Paths) = 0;
+  end
   else
     Result := True;
+end;
+
+{ The PATH with the folder WinDict is in added: never after an empty entry,
+  as one ending with a semicolon would leave. }
+function AddedPath(Param: String): String;
+var
+  Paths: String;
+begin
+  if not RegQueryStringValue(HKLM, '{#EnvironmentKey}', 'Path', Paths) then
+    Paths := '';
+  while (Length(Paths) > 0) and (Paths[Length(Paths)] = ';') do
+    Delete(Paths, Length(Paths), 1);
+  if Paths = '' then
+    Result := ExpandConstant('{app}')
+  else
+    Result := Paths + ';' + ExpandConstant('{app}');
 end;
 
 { Takes the folder WinDict is in off the PATH again. }

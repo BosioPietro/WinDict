@@ -25,8 +25,10 @@
 
     With -Restart, WinDict is then started again, so the build that runs
     is the one the choice calls for; WinDict passes it when the user turns
-    UI access on or off (see src/installed.rs). If the script fails, WinDict
-    keeps running, to say so.
+    UI access on or off (see src/installed.rs). Only the WinDict installed
+    here and running in this session is stopped. If the script fails,
+    WinDict keeps running, or is started again without UI access if
+    WinDict-uiaccess.exe had to be stopped to be signed, to say so.
 #>
 #Requires -RunAsAdministrator
 param(
@@ -107,15 +109,34 @@ function Disable-UIAccess {
     Remove-WinDictCertificates
 }
 
+# Stops the WinDict installed here running in this session, as $Names, and
+# waits for it to exit, so its files can be signed. One run from elsewhere,
+# or in another user's session, is left alone. Returns whether it ran.
+function Stop-WinDict([string[]]$Names) {
+    $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    $running = @($Names | ForEach-Object { [Diagnostics.Process]::GetProcessesByName($_) } |
+        Where-Object {
+            $_.SessionId -eq $session -and $_.Path -and
+            $_.Path.StartsWith("$PSScriptRoot\", 'OrdinalIgnoreCase')
+        })
+    foreach ($process in $running) {
+        try {
+            $process.Kill()
+            [void]$process.WaitForExit(5000)
+        } catch { }
+    }
+    return $running.Count -gt 0
+}
+
+# Through Explorer, so WinDict runs as the user, not elevated.
+function Start-WinDict {
+    Start-Process $Explorer -ArgumentList "`"$(Join-Path $PSScriptRoot 'WinDict.exe')`""
+}
+
 function Restart-WinDict {
     if (-not $Restart) { return }
-    # Only the copy installed here: one run from elsewhere is left alone.
-    Get-Process -Name WinDict, WinDict-uiaccess -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -and $_.Path.StartsWith("$PSScriptRoot\", 'OrdinalIgnoreCase') } |
-        Stop-Process -Force
-    Start-Sleep -Milliseconds 300
-    # Through Explorer, so WinDict runs as the user, not elevated.
-    Start-Process $Explorer -ArgumentList "`"$(Join-Path $PSScriptRoot 'WinDict.exe')`""
+    [void](Stop-WinDict 'WinDict', 'WinDict-uiaccess')
+    Start-WinDict
 }
 
 if ($Disable) {
@@ -128,6 +149,7 @@ if ($Resign) {
     $on = Get-ItemProperty $Key -Name UIAccess -ErrorAction SilentlyContinue
     if (-not $on -or $on.UIAccess -ne 1) { return }
 }
+$stopped = $false
 try {
     # What's signed and the certificate the machine trusts are both in this
     # folder: never one others than administrators can change. Windows
@@ -136,6 +158,10 @@ try {
         throw "Users other than administrators can change $PSScriptRoot, so WinDict can't have UI access there."
     }
     if (-not (Test-Path $Exe)) { throw "Executable not found: $Exe" }
+    # A running WinDict-uiaccess.exe can't be signed: it's stopped first,
+    # when WinDict is to be restarted anyway. The installer stops it itself
+    # before -Resign.
+    if ($Restart) { $stopped = Stop-WinDict 'WinDict-uiaccess' }
 
     # A fresh certificate every time; old ones are removed. Its key is made
     # in the machine's store, which only administrators can read, not the
@@ -177,6 +203,9 @@ try {
     # trying to start it. The failure reported is the one that got here.
     $failure = $_
     try { Disable-UIAccess } catch { }
+    # The WinDict stopped to sign it comes back, without UI access, to say
+    # it failed.
+    if ($stopped) { try { Start-WinDict } catch { } }
     throw $failure
 }
 Restart-WinDict

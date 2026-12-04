@@ -226,8 +226,8 @@ impl App {
     /// notification.
     pub(super) fn after_ui_access(&mut self, on: bool) {
         self.save_setting(|config| config.ui_access_asked = None);
-        let ui_access = installed::ui_access_on();
-        let failed = ui_access != on;
+        let (ui_access, failed) =
+            ui_access_outcome(on, installed::ui_access_on(), selection::has_ui_access());
         let (title, detail) = match (failed, on) {
             (false, true) => (tr().ui_access_on, tr().ui_access_on_detail),
             (false, false) => (tr().ui_access_off, tr().ui_access_off_detail),
@@ -266,5 +266,40 @@ impl App {
                 .ok();
         }
         self.intro.as_mut()
+    }
+}
+
+/// How turning UI access `on` or off went, once WinDict has restarted:
+/// whether the switch shows it on, and whether it failed. The setting
+/// (`setting`, as uiaccess.ps1 left it) isn't enough when it was turned on:
+/// if WinDict-uiaccess.exe couldn't start, WinDict.exe runs in its place,
+/// so only this process having UI access (`process`) says it worked.
+fn ui_access_outcome(on: bool, setting: bool, process: bool) -> (bool, bool) {
+    if on {
+        (process, !(setting && process))
+    } else {
+        (setting, setting || process)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ui_access_outcome;
+
+    #[test]
+    fn ui_access_outcome_follows_the_process() {
+        // Turned on, and this is the UI access build.
+        assert_eq!(ui_access_outcome(true, true, true), (true, false));
+        // Turned on, but WinDict.exe runs instead: the handover failed.
+        assert_eq!(ui_access_outcome(true, true, false), (false, true));
+        // The script failed and turned it off again.
+        assert_eq!(ui_access_outcome(true, false, false), (false, true));
+        // Turned off.
+        assert_eq!(ui_access_outcome(false, false, false), (false, false));
+        // Still on: the script failed.
+        assert_eq!(ui_access_outcome(false, true, true), (true, true));
+        assert_eq!(ui_access_outcome(false, true, false), (true, true));
+        // Off, yet this process still has it.
+        assert_eq!(ui_access_outcome(false, false, true), (false, true));
     }
 }

@@ -8,7 +8,7 @@
 //! asking (see installer/update.ps1).
 
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -224,6 +224,18 @@ fn run_task() -> Result<(), String> {
     }
 }
 
+/// Whether `old`, the executable `current` replaces, may be deleted: a
+/// WinDict one, in the same folder, but not `current` itself. The paths are
+/// compared as Windows reads them (`installed::same_path`).
+fn removable(old: &Path, current: &Path) -> bool {
+    installed::is_windict_exe(old)
+        && !installed::same_path(old, current)
+        && match (old.parent(), current.parent()) {
+            (Some(a), Some(b)) => installed::same_path(a, b),
+            _ => false,
+        }
+}
+
 /// This executable was started by the version it replaces, to take its place.
 pub struct Replacing {
     old: PathBuf,
@@ -257,10 +269,7 @@ impl Replacing {
         let Ok(current) = std::env::current_exe() else {
             return;
         };
-        if !installed::is_windict_exe(&self.old)
-            || self.old == current
-            || self.old.parent() != current.parent()
-        {
+        if !removable(&self.old, &current) {
             return;
         }
         for _ in 0..20 {
@@ -334,6 +343,27 @@ mod tests {
         // Not newer.
         assert_eq!(parse(&json, "0.21.0", Edition::Portable), Ok(None));
         assert_eq!(parse(&json, "0.22.0", Edition::Portable), Ok(None));
+    }
+
+    #[test]
+    fn removes_only_an_old_windict_beside_this_one() {
+        // In place of this one, C:\Apps\WinDict-v0.21.0.exe.
+        let removable =
+            |old: &str| removable(Path::new(old), Path::new(r"C:\Apps\WinDict-v0.21.0.exe"));
+        assert!(removable(r"C:\Apps\WinDict-v0.20.3.exe"));
+        // The same folder, written another way.
+        assert!(removable(r"c:\APPS\WinDict-v0.20.3.exe"));
+        assert!(removable("C:/Apps/WinDict-v0.20.3.exe"));
+        assert!(removable(r"\\?\C:\Apps\WinDict-v0.20.3.exe"));
+        // Never this one, however it's written.
+        assert!(!removable(r"C:\Apps\WinDict-v0.21.0.exe"));
+        assert!(!removable(r"c:\apps\windict-V0.21.0.EXE"));
+        assert!(!removable(r"\\?\C:\Apps\WinDict-v0.21.0.exe"));
+        assert!(!removable("C:/Apps/WinDict-v0.21.0.exe"));
+        // Nor one elsewhere, nor one that isn't WinDict.
+        assert!(!removable(r"C:\Downloads\WinDict-v0.20.3.exe"));
+        assert!(!removable(r"C:\Apps\notepad.exe"));
+        assert!(!removable("WinDict-v0.20.3.exe"));
     }
 
     #[test]
