@@ -18,6 +18,7 @@ use windows::Win32::System::Ole::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::System::Variant::{VARIANT, VT_I4};
 use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -241,7 +242,7 @@ impl Capturer {
             // billion pixels up).
             if let Some(r) = bounding_rect(&caret).filter(is_line_sized) {
                 return Some(RECT {
-                    right: r.left + 1,
+                    right: r.left.saturating_add(1),
                     ..r
                 });
             }
@@ -261,13 +262,13 @@ impl Capturer {
             };
             if let Some(r) = character(TextPatternRangeEndpoint_Start, -1) {
                 return Some(RECT {
-                    left: r.right - 1,
+                    left: r.right.saturating_sub(1),
                     ..r
                 });
             }
             if let Some(r) = character(TextPatternRangeEndpoint_End, 1) {
                 return Some(RECT {
-                    right: r.left + 1,
+                    right: r.left.saturating_add(1),
                     ..r
                 });
             }
@@ -435,11 +436,39 @@ fn create_uia() -> Option<IUIAutomation> {
 /// Whether `r` could be a caret or a line of selected text: about a line
 /// tall, and on a screen.
 pub fn is_line_sized(r: &RECT) -> bool {
-    let height = r.bottom - r.top;
-    r.right >= r.left
-        && height > 0
-        && height < 160
-        && !unsafe { MonitorFromRect(r, MONITOR_DEFAULTTONULL) }.is_invalid()
+    // Checked before the monitor is asked for, as most nonsense fails it.
+    if !line_sized(r, MAX_SCALE) {
+        return false;
+    }
+    let monitor = unsafe { MonitorFromRect(r, MONITOR_DEFAULTTONULL) };
+    if monitor.is_invalid() {
+        return false;
+    }
+    let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
+    unsafe {
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+    }
+    line_sized(r, dpi_y as f32 / 96.0)
+}
+
+/// The tallest a line of text can be, in DIPs.
+const MAX_LINE_DIPS: f32 = 160.0;
+
+/// The largest scale (pixels per DIP) Windows offers.
+const MAX_SCALE: f32 = 5.0;
+
+/// [`is_line_sized`] without the monitor: whether `r` is about a line tall
+/// at `scale` pixels per DIP. Measured in `i64`, as apps report rectangles
+/// billions of pixels off, which `i32` would wrap around.
+fn line_sized(r: &RECT, scale: f32) -> bool {
+    let width = i64::from(r.right) - i64::from(r.left);
+    let height = i64::from(r.bottom) - i64::from(r.top);
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    width >= 0 && height > 0 && (height as f64) < f64::from(MAX_LINE_DIPS * scale)
 }
 
 /// The caret as the foreground app reports it to accessibility tools: the
@@ -935,4 +964,95 @@ fn is_restorable(format: u32) -> bool {
         name.as_str(),
         "DataObject" | "Ole Private Data" | "OwnerLink" | "ObjectLink" | "Native"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn normal_lines_are_line_sized() {
+        assert!(line_sized(&rect(100, 200, 101, 220), 1.0));
+        assert!(line_sized(&rect(100, 200, 400, 359), 1.0));
+        // A caret with no width still counts.
+        assert!(line_sized(&rect(100, 200, 100, 220), 1.0));
+        assert!(line_sized(&rect(-500, -300, -499, -280), 1.0));
+    }
+
+    #[test]
+    fn too_tall_is_not_line_sized() {
+        assert!(!line_sized(&rect(0, 0, 10, 160), 1.0));
+        assert!(!line_sized(&rect(0, 0, 10, 1080), 1.0));
+    }
+
+    #[test]
+    fn empty_or_inverted_is_not_line_sized() {
+        assert!(!line_sized(&rect(0, 0, 0, 0), 1.0));
+        assert!(!line_sized(&rect(10, 20, 30, 20), 1.0));
+        assert!(!line_sized(&rect(10, 40, 30, 20), 1.0));
+        assert!(!line_sized(&rect(30, 20, 10, 40), 1.0));
+    }
+
+    #[test]
+    fn extreme_rects_do_not_wrap_around() {
+        // In i32, MAX - MIN wraps to -1 and MIN - MAX to 1.
+        assert!(!line_sized(&rect(0, i32::MIN, 10, i32::MAX), 1.0));
+        assert!(!line_sized(&rect(0, i32::MAX, 10, i32::MIN), 1.0));
+        assert!(!line_sized(&rect(i32::MAX, 0, i32::MIN, 20), 1.0));
+        assert!(line_sized(&rect(i32::MIN, 0, i32::MAX, 20), 1.0));
+        assert!(!line_sized(
+            &rect(0, -2_000_000_000, 10, 2_000_000_000),
+            1.0
+        ));
+        assert!(!line_sized(
+            &rect(0, 2_000_000_000, 10, -2_000_000_000),
+            1.0
+        ));
+        assert!(!line_sized(&rect(0, i32::MIN, 10, i32::MAX), MAX_SCALE));
+        // Far off, but line sized: only the monitor rules it out.
+        assert!(line_sized(&rect(0, i32::MIN, 1, i32::MIN + 20), 1.0));
+        assert!(line_sized(&rect(0, i32::MAX - 20, 1, i32::MAX), 1.0));
+    }
+
+    #[test]
+    fn threshold_scales_with_dpi() {
+        // An 80 DIP heading at 250%: 200 pixels.
+        let heading = rect(0, 0, 500, 200);
+        assert!(!line_sized(&heading, 1.0));
+        assert!(line_sized(&heading, 2.0));
+        assert!(line_sized(&heading, 2.5));
+        // 160 DIPs is too tall at every scale.
+        assert!(!line_sized(&rect(0, 0, 10, 320), 2.0));
+        assert!(line_sized(&rect(0, 0, 10, 319), 2.0));
+        assert!(!line_sized(&rect(0, 0, 10, 400), 2.5));
+        assert!(line_sized(&rect(0, 0, 10, 399), 2.5));
+        assert!(line_sized(&rect(0, 0, 10, 239), 1.5));
+        assert!(!line_sized(&rect(0, 0, 10, 240), 1.5));
+    }
+
+    #[test]
+    fn bad_scale_falls_back_to_one() {
+        let r = rect(0, 0, 10, 159);
+        let tall = rect(0, 0, 10, 160);
+        for scale in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert!(line_sized(&r, scale));
+            assert!(!line_sized(&tall, scale));
+        }
+    }
+
+    #[test]
+    fn off_screen_rects_are_not_line_sized() {
+        assert!(!is_line_sized(&rect(0, i32::MIN, 1, i32::MIN + 20)));
+        assert!(!is_line_sized(&rect(0, i32::MIN, 10, i32::MAX)));
+        assert!(!is_line_sized(&rect(0, 0, 0, 0)));
+    }
 }
