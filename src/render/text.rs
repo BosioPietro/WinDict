@@ -34,14 +34,18 @@ impl Renderer {
         // Where what the button follows ends, and where the button's middle
         // goes so that its glyph rests on the last line's baseline, as one
         // more letter would.
-        let (end_x, base) = line_end(&title, &word);
+        let (end_x, base) = line_end(&title);
         let mut end = (indent + end_x, base - BUTTON_INK_BELOW);
         let mut pronunciation = None;
         if let Some(p) = phonetic {
             let gap = 10.0;
             let phon = self.text(p, &self.formats.phonetic, room - button_room)?;
             let (phon_w, phon_h, phon_baseline) = metrics(&phon);
-            let wrapped = title_w + gap + phon_w + button_room > room;
+            // Under the word when it doesn't fit after it, or when the word
+            // takes more than a line: beside its first, it'd read as part
+            // of the word that's left under it.
+            let wrapped =
+                line_metrics(&title).len() > 1 || title_w + gap + phon_w + button_room > room;
             let (x, y) = if wrapped {
                 height += 2.0 + phon_h;
                 (indent, title_h + 2.0)
@@ -49,7 +53,7 @@ impl Renderer {
                 // Same line, sharing the baseline.
                 (indent + title_w + gap, baseline - phon_baseline)
             };
-            let (end_x, base) = line_end(&phon, p);
+            let (end_x, base) = line_end(&phon);
             end = (x + end_x, y + base - BUTTON_INK_BELOW);
             pronunciation = Some(Placed {
                 layout: Layout {
@@ -114,8 +118,27 @@ impl Renderer {
             unsafe { line.HitTestTextPosition(at, false, &mut x, &mut y, &mut hit)? };
             Ok(x)
         };
+        // Across what's selected, wherever its characters went: written right
+        // to left, its first is on its right, and mixed with text written the
+        // other way it can come in pieces.
         let span = match selected {
-            Some((from, to)) => Some((x_at(from)?, x_at(to)?)),
+            Some((from, to)) if from != to => {
+                let range = DWRITE_TEXT_RANGE {
+                    startPosition: from.min(to),
+                    length: from.abs_diff(to),
+                };
+                match span_of(&hit_rects(&line, range)) {
+                    Some(span) => Some(span),
+                    None => {
+                        let (a, b) = (x_at(from)?, x_at(to)?);
+                        Some((a.min(b), a.max(b)))
+                    }
+                }
+            }
+            Some((at, _)) => {
+                let x = x_at(at)?;
+                Some((x, x))
+            }
             None => None,
         };
         let caret = Caret {

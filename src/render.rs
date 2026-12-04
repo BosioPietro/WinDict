@@ -605,7 +605,8 @@ pub struct Caret {
     pub height: f32,
 }
 
-/// Where a stretch of laid-out text starts and ends, across it, in DIPs.
+/// Where a stretch of laid-out text starts and ends, across it, in DIPs:
+/// its left edge, then its right, whichever way it's written.
 pub type Span = (f32, f32);
 
 struct Formats {
@@ -985,10 +986,9 @@ fn hit_rects(layout: &IDWriteTextLayout, range: DWRITE_TEXT_RANGE) -> Vec<DWRITE
     }
 }
 
-/// Where `text`, laid out in `layout`, ends: right after its last
-/// character, and the baseline of the line that's on.
-fn line_end(layout: &IDWriteTextLayout, text: &str) -> (f32, f32) {
-    let lines = unsafe {
+/// The lines of a laid-out text, one at least.
+fn line_metrics(layout: &IDWriteTextLayout) -> Vec<DWRITE_LINE_METRICS> {
+    unsafe {
         let mut m = DWRITE_TEXT_METRICS::default();
         let _ = layout.GetMetrics(&mut m);
         let mut lines = vec![DWRITE_LINE_METRICS::default(); m.lineCount.max(1) as usize];
@@ -996,17 +996,35 @@ fn line_end(layout: &IDWriteTextLayout, text: &str) -> (f32, f32) {
         let _ = layout.GetLineMetrics(Some(&mut lines), &mut count);
         lines.truncate(count.max(1) as usize);
         lines
-    };
+    }
+}
+
+/// Where a laid-out text ends on the page: the right edge of the ink on
+/// its last line, and that line's baseline. It's where its last character
+/// ends only when that's written left to right: a word written right to
+/// left ends on its left, and the line still reaches out to its right.
+fn line_end(layout: &IDWriteTextLayout) -> (f32, f32) {
+    let lines = line_metrics(layout);
     let (last, above) = lines.split_last().expect("one line at least");
     let baseline = above.iter().map(|l| l.height).sum::<f32>() + last.baseline;
-    let len = text.encode_utf16().count() as u32;
-    if len == 0 {
+    let range = DWRITE_TEXT_RANGE {
+        startPosition: above.iter().map(|l| l.length).sum(),
+        length: last.length - last.trailingWhitespaceLength,
+    };
+    if range.length == 0 {
         return (0.0, baseline);
     }
-    let (mut x, mut y) = (0.0, 0.0);
-    let mut hit = DWRITE_HIT_TEST_METRICS::default();
-    let _ = unsafe { layout.HitTestTextPosition(len - 1, true, &mut x, &mut y, &mut hit) };
-    (x, baseline)
+    let right = span_of(&hit_rects(layout, range)).map_or(0.0, |(_, right)| right);
+    (right, baseline)
+}
+
+/// From the left edge of the leftmost of `rects` to the right edge of the
+/// rightmost, or nothing if there are none.
+fn span_of(rects: &[DWRITE_HIT_TEST_METRICS]) -> Option<Span> {
+    rects.iter().fold(None, |span, r| {
+        let (left, right) = (r.left, r.left + r.width);
+        Some(span.map_or((left, right), |(l, h): Span| (l.min(left), h.max(right))))
+    })
 }
 
 /// The height of the first line of a laid-out text.
@@ -1016,4 +1034,91 @@ fn first_line_height(layout: &IDWriteTextLayout) -> f32 {
     // Fails with "buffer too small" when there are more lines, after filling in the first.
     let _ = unsafe { layout.GetLineMetrics(Some(&mut lines), &mut count) };
     lines[0].height
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `text` laid out in 20 DIP Segoe UI, `width` wide.
+    fn lay_out(text: &str, width: f32) -> IDWriteTextLayout {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
+            let format = dwrite
+                .CreateTextFormat(
+                    w!("Segoe UI"),
+                    None,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    20.0,
+                    w!("en-us"),
+                )
+                .unwrap();
+            dwrite
+                .CreateTextLayout(&wide, &format, width, 1000.0)
+                .unwrap()
+        }
+    }
+
+    #[test]
+    fn a_line_ends_on_its_right_whichever_way_its_written() {
+        for word in [
+            "hello",
+            "\u{05E9}\u{05DC}\u{05D5}\u{05DD}",
+            "\u{0633}\u{0644}\u{0627}\u{0645}",
+        ] {
+            let layout = lay_out(word, 1000.0);
+            let (width, _, baseline) = metrics(&layout);
+            let (end, base) = line_end(&layout);
+            assert!(width > 10.0, "{word}");
+            assert!(
+                (end - width).abs() < 0.5,
+                "{word}: ends at {end}, {width} wide"
+            );
+            assert_eq!(base, baseline, "{word}");
+        }
+    }
+
+    #[test]
+    fn a_wrapped_line_ends_on_its_last_line() {
+        let layout = lay_out("aaaa bb", 60.0);
+        assert_eq!(line_metrics(&layout).len(), 2);
+        let (_, _, first) = metrics(&layout);
+        let (end, base) = line_end(&layout);
+        // "bb" is narrower than "aaaa ", and the space after "aaaa" isn't ink.
+        let (bb, _, _) = metrics(&lay_out("bb", 1000.0));
+        assert!((end - bb).abs() < 0.5, "ends at {end}, bb is {bb}");
+        assert!(base > first);
+    }
+
+    #[test]
+    fn nothing_ends_at_the_start() {
+        assert_eq!(line_end(&lay_out("", 100.0)).0, 0.0);
+        assert_eq!(line_end(&lay_out("   ", 100.0)).0, 0.0);
+    }
+
+    #[test]
+    fn spans_run_left_to_right() {
+        let rect = |left, width| DWRITE_HIT_TEST_METRICS {
+            left,
+            width,
+            ..Default::default()
+        };
+        assert_eq!(span_of(&[]), None);
+        assert_eq!(
+            span_of(&[rect(30.0, 10.0), rect(5.0, 10.0)]),
+            Some((5.0, 40.0))
+        );
+        // Selecting a right-to-left word from its first letter to its last
+        // still spans it left to right.
+        let layout = lay_out("ab \u{05E9}\u{05DC}\u{05D5}\u{05DD} cd", 1000.0);
+        let range = DWRITE_TEXT_RANGE {
+            startPosition: 3,
+            length: 4,
+        };
+        let (left, right) = span_of(&hit_rects(&layout, range)).unwrap();
+        assert!(right - left > 10.0, "{left}..{right}");
+    }
 }
