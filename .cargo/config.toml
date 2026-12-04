@@ -2,4 +2,6 @@
 # on PCs that may not have the Visual C++ redistributable, and from the
 # Downloads folder, where a DLL of its name could be waiting beside them.
 [target.'cfg(all(windows, target_env = "msvc"))']
-rustflags = ["-C", "target-feature=+crt-static"]
+# Control Flow Guard checks indirect calls against the functions the
+# executable has, so a hijacked pointer can't jump into the middle of one.
+rustflags = ["-C", "target-feature=+crt-static", "-C", "control-flow-guard=checks"]

@@ -19,15 +19,15 @@ jobs:
           targets: aarch64-pc-windows-msvc
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo fmt --check
-      - run: cargo clippy --release --all-targets -- -D warnings
-      - run: cargo clippy --release --all-targets --features uiaccess -- -D warnings
+      - run: cargo clippy --locked --release --all-targets -- -D warnings
+      - run: cargo clippy --locked --release --all-targets --features uiaccess -- -D warnings
       # Once in debug too, where overflows and debug assertions panic.
-      - run: cargo test
-      - run: cargo test --release
-      - run: cargo test --release --features uiaccess
-      - run: cargo build --release
+      - run: cargo test --locked
+      - run: cargo test --locked --release
+      - run: cargo test --locked --release --features uiaccess
+      - run: cargo build --locked --release
       # For Windows on ARM, which can only be built here, not run.
-      - run: cargo build --release --target aarch64-pc-windows-msvc
+      - run: cargo build --locked --release --target aarch64-pc-windows-msvc
       # Each takes its DLLs from System32 only and carries the C runtime;
       # see tools/check_imports.py.
       - run: >
@@ -50,16 +50,25 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/windict.exe dist/WinDict.exe
           Copy-Item target/release/wd.exe dist/wd.exe
-          cargo build --release --features uiaccess
+          cargo build --locked --release --features uiaccess
           if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
           Copy-Item target/release/windict.exe dist/WinDict-uiaccess.exe
+          python tools/check_imports.py dist/WinDict-uiaccess.exe
+          if ($LASTEXITCODE -ne 0) { throw 'WinDict-uiaccess.exe would take DLLs from beside it' }
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y }
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw 'installing Inno Setup failed' }
+          }
           & $iscc "/DVersion=$version" installer/windict.iss
           if ($LASTEXITCODE -ne 0) { throw 'ISCC failed' }
+          # The setup can only be built, and so linted, with the installer
+          # it carries.
           $env:WINDICT_SETUP = (Resolve-Path "dist/WinDict-v$version-inno.exe").Path
-          cargo build --release --features setup --bin windict-setup
+          cargo clippy --locked --release --all-targets --features setup -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'cargo clippy failed' }
+          cargo build --locked --release --features setup --bin windict-setup
           if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
           Copy-Item target/release/windict-setup.exe "dist/WinDict-v$version-setup.exe"
           python tools/check_imports.py target/release/windict-setup.exe

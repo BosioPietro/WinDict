@@ -22,6 +22,11 @@ env:
 jobs:
   release:
     runs-on: windows-latest
+    permissions:
+      contents: write
+      # For the build provenance attestation of the files released.
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -36,13 +41,20 @@ jobs:
           if ($env:TAG -ne "v$version") { throw "$env:TAG doesn't match Cargo.toml's $version" }
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
+          components: clippy, rustfmt
           targets: aarch64-pc-windows-msvc
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo test --release
-      - run: cargo build --release
+      # The same checks as build.yml, so a release can't skip them.
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --release --all-targets -- -D warnings
+      - run: cargo clippy --locked --release --all-targets --features uiaccess -- -D warnings
+      - run: cargo test --locked
+      - run: cargo test --locked --release
+      - run: cargo test --locked --release --features uiaccess
+      - run: cargo build --locked --release
       # The ARM build can only be built here, not run: the tests above
       # stand for it.
-      - run: cargo build --release --target $env:ARM64
+      - run: cargo build --locked --release --target $env:ARM64
       - name: Name the executables after the version
         shell: pwsh
         run: |
@@ -58,14 +70,17 @@ jobs:
           Copy-Item target/release/wd.exe dist/wd.exe
           Copy-Item "WinDict-$env:TAG-arm64.exe" dist/arm64/WinDict.exe
           Copy-Item "target/$env:ARM64/release/wd.exe" dist/arm64/wd.exe
-          cargo build --release --features uiaccess
+          cargo build --locked --release --features uiaccess
           if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
           Copy-Item target/release/windict.exe dist/WinDict-uiaccess.exe
-          cargo build --release --features uiaccess --target $env:ARM64
+          cargo build --locked --release --features uiaccess --target $env:ARM64
           if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
           Copy-Item "target/$env:ARM64/release/windict.exe" dist/arm64/WinDict-uiaccess.exe
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y }
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw 'installing Inno Setup failed' }
+          }
           $version = $env:TAG.TrimStart('v')
           & $iscc "/DVersion=$version" installer/windict.iss
           if ($LASTEXITCODE -ne 0) { throw 'ISCC failed' }
@@ -77,13 +92,44 @@ jobs:
         shell: pwsh
         run: |
           $env:WINDICT_SETUP = (Resolve-Path "dist/WinDict-$env:TAG-inno.exe").Path
-          cargo build --release --features setup --bin windict-setup
+          cargo clippy --locked --release --all-targets --features setup -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'cargo clippy failed' }
+          cargo build --locked --release --features setup --bin windict-setup
           if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
           Copy-Item target/release/windict-setup.exe "dist/WinDict-$env:TAG-setup.exe"
           $env:WINDICT_SETUP = (Resolve-Path "dist/arm64/WinDict-$env:TAG-arm64-inno.exe").Path
-          cargo build --release --features setup --bin windict-setup --target $env:ARM64
+          cargo build --locked --release --features setup --bin windict-setup --target $env:ARM64
           if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
           Copy-Item "target/$env:ARM64/release/windict-setup.exe" "dist/WinDict-$env:TAG-arm64-setup.exe"
+      # Each takes its DLLs from System32 only and carries the C runtime;
+      # see tools/check_imports.py.
+      - name: Check the executables
+        shell: pwsh
+        run: |
+          python tools/check_imports.py `
+            dist/WinDict.exe dist/wd.exe dist/WinDict-uiaccess.exe "dist/WinDict-$env:TAG-setup.exe" `
+            dist/arm64/WinDict.exe dist/arm64/wd.exe dist/arm64/WinDict-uiaccess.exe "dist/WinDict-$env:TAG-arm64-setup.exe"
+          if ($LASTEXITCODE -ne 0) { throw 'an executable would take DLLs from beside it' }
+      # The files released, with their checksums and where they were built.
+      - name: Gather the files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item "WinDict-$env:TAG.exe", "WinDict-$env:TAG-arm64.exe" out/
+          Copy-Item "dist/WinDict-$env:TAG-setup.exe", "dist/WinDict-$env:TAG-arm64-setup.exe" out/
+          $sums = Get-ChildItem out -File | Sort-Object Name | ForEach-Object {
+            "$((Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLowerInvariant())  $($_.Name)"
+          }
+          # LF line endings, as sha256sum -c expects.
+          [IO.File]::WriteAllText("$PWD/out/SHA256SUMS.txt", ($sums -join "`n") + "`n")
+          Get-Content out/SHA256SUMS.txt
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            out/WinDict-${{ env.TAG }}.exe
+            out/WinDict-${{ env.TAG }}-arm64.exe
+            out/WinDict-${{ env.TAG }}-setup.exe
+            out/WinDict-${{ env.TAG }}-arm64-setup.exe
       # The features and fixes since the last release; see cliff.toml. Run from
       # the Actions tab, the tag doesn't exist yet, so the commits since the
       # last tag are named after it.
@@ -102,8 +148,9 @@ jobs:
           tag_name: ${{ env.TAG }}
           target_commitish: ${{ github.sha }}
           files: |
-            WinDict-${{ env.TAG }}.exe
-            WinDict-${{ env.TAG }}-arm64.exe
-            dist/WinDict-${{ env.TAG }}-setup.exe
-            dist/WinDict-${{ env.TAG }}-arm64-setup.exe
+            out/WinDict-${{ env.TAG }}.exe
+            out/WinDict-${{ env.TAG }}-arm64.exe
+            out/WinDict-${{ env.TAG }}-setup.exe
+            out/WinDict-${{ env.TAG }}-arm64-setup.exe
+            out/SHA256SUMS.txt
           body_path: notes.md

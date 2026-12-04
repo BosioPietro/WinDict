@@ -13,14 +13,18 @@ import struct
 import sys
 
 SYSTEM32_ONLY = 0x800
+IMPORT = 1
 LOAD_CONFIG = 10
+DELAY_IMPORT = 13
 # Where DependentLoadFlags is in a 64-bit IMAGE_LOAD_CONFIG_DIRECTORY.
 DEPENDENT_LOAD_FLAGS = 0x4E
 
 
 def read(path):
-    """The DLLs `path` imports, and its DependentLoadFlags (None if it has none)."""
-    data = open(path, "rb").read()
+    """The DLLs `path` imports, delay-loaded ones included, and its
+    DependentLoadFlags (None if it has none)."""
+    with open(path, "rb") as f:
+        data = f.read()
     pe = struct.unpack_from("<I", data, 0x3C)[0]
     if data[pe : pe + 4] != b"PE\0\0":
         raise ValueError("not an executable")
@@ -29,31 +33,54 @@ def read(path):
     optional = pe + 24
     if struct.unpack_from("<H", data, optional)[0] != 0x20B:
         raise ValueError("not a 64-bit executable")
+    count = struct.unpack_from("<I", data, optional + 108)[0]
     directories = optional + 112
+
+    def directory(index):
+        """The RVA of data directory `index`, 0 if the file has none."""
+        if index >= count:
+            return 0
+        return struct.unpack_from("<I", data, directories + 8 * index)[0]
+
     table = []
     for i in range(sections):
         at = optional + optional_size + 40 * i
-        size, address, raw_size, raw = struct.unpack_from("<IIII", data, at + 8)
-        table.append((address, max(size, raw_size), raw))
+        _, address, raw_size, raw = struct.unpack_from("<IIII", data, at + 8)
+        table.append((address, raw_size, raw))
 
     def offset(rva):
-        for address, size, raw in table:
-            if address <= rva < address + size:
+        # Only the bytes in the file: past them (as in .bss) is zeros in
+        # memory, not the next section's bytes.
+        for address, raw_size, raw in table:
+            if address <= rva < address + raw_size:
                 return rva - address + raw
         raise ValueError("an address outside the file's sections")
 
+    def name(rva):
+        start = offset(rva)
+        return data[start : data.index(b"\0", start)].decode("ascii")
+
     imports = []
-    rva = struct.unpack_from("<I", data, directories + 8)[0]
+    # IMAGE_IMPORT_DESCRIPTOR: 20 bytes, the name's RVA at 12.
+    rva = directory(IMPORT)
     at = offset(rva) if rva else None
     while at is not None:
-        name = struct.unpack_from("<I", data, at + 12)[0]
-        if not name:
+        dll = struct.unpack_from("<I", data, at + 12)[0]
+        if not dll:
             break
-        start = offset(name)
-        imports.append(data[start : data.index(b"\0", start)].decode("ascii"))
+        imports.append(name(dll))
         at += 20
+    # IMAGE_DELAYLOAD_DESCRIPTOR: 32 bytes, the name's RVA at 4.
+    rva = directory(DELAY_IMPORT)
+    at = offset(rva) if rva else None
+    while at is not None:
+        dll = struct.unpack_from("<I", data, at + 4)[0]
+        if not dll:
+            break
+        imports.append(name(dll))
+        at += 32
     flags = None
-    rva = struct.unpack_from("<I", data, directories + 8 * LOAD_CONFIG)[0]
+    rva = directory(LOAD_CONFIG)
     if rva:
         at = offset(rva)
         if struct.unpack_from("<I", data, at)[0] >= DEPENDENT_LOAD_FLAGS + 2:

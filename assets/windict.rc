@@ -1,3 +1,0 @@
-#define RT_MANIFEST 24
-1 ICON "windict.ico"
-1 RT_MANIFEST "windict.manifest"
