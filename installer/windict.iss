@@ -86,6 +86,7 @@ Source: "update.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\.download-*"
+Type: files; Name: "{app}\update.log"
 ; Inno only removes folders it created itself.
 Type: dirifempty; Name: "{app}"
 

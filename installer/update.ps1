@@ -105,57 +105,137 @@ if ($Register) {
 $ProgressPreference = 'SilentlyContinue'
 
 $Api = 'https://api.github.com/repos/BosioPietro/WinDict/releases/latest'
+# Where release files are downloaded from: the URL is built from the tag and
+# the file's name, both checked, never taken as the API gives it.
+$Downloads = 'https://github.com/BosioPietro/WinDict/releases/download'
+# Anything bigger isn't a WinDict setup (as src/update.rs's MAX_SIZE).
+$MaxSize = 64MB
+# The task is stopped after 10 minutes, which skips the cleanup below: the
+# download gives up well before.
+$ApiTimeout = 30
+$DownloadTimeout = [TimeSpan]::FromMinutes(5)
 # What the setup wrote when it installed WinDict: only administrators can
 # change it. The AppId is installer/windict.iss's.
 $Uninstall = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{DDA83B7B-331F-48D2-BD93-4B1945B33E32}_is1'
+# Nobody sees the task run: what it did, and why it failed, is written here,
+# beside this script, where only administrators can write.
+$Log = Join-Path $PSScriptRoot 'update.log'
 
-# "v1.2.3" or "1.2.3" as a version, or $null.
+# Adds a line to the log, starting it again once it's grown big. Never fails.
+function Write-Log([string]$Message) {
+    try {
+        $file = [IO.FileInfo]::new($Log)
+        if ($file.Exists -and $file.Length -gt 256KB) { $file.Delete() }
+        $stamp = [DateTime]::Now.ToString('yyyy-MM-dd HH:mm:ss')
+        [IO.File]::AppendAllText($Log, "$stamp $Message`r`n")
+    } catch {}
+}
+
+# "v1.2.3" or "1.2.3" as a version, or $null. Nothing else is one, so a tag
+# that is one is safe in a URL.
 function ConvertTo-Version([string]$Tag) {
-    if ($Tag -match '^v?(\d+)\.(\d+)\.(\d+)$') {
+    if ($Tag -match '^v?(\d{1,9})\.(\d{1,9})\.(\d{1,9})\z') {
         return [version]::new([int]$Matches[1], [int]$Matches[2], [int]$Matches[3])
     }
     return $null
 }
 
+# Downloads $Url to $Path, which must be $Size bytes, all of it within
+# $Within: stops as soon as it's bigger, slower or redirected off HTTPS.
+function Save-Download([string]$Url, [string]$Path, [long]$Size, [TimeSpan]$Within) {
+    $deadline = [DateTime]::UtcNow + $Within
+    $request = [Net.HttpWebRequest]::Create($Url)
+    $request.Timeout = $ApiTimeout * 1000
+    $request.ReadWriteTimeout = $ApiTimeout * 1000
+    $request.UserAgent = 'WinDict-update'
+    $response = $request.GetResponse()
+    try {
+        if ($response.ResponseUri.Scheme -ne 'https') { throw "The download was redirected off HTTPS" }
+        if ($response.ContentLength -gt $Size) { throw "The download is bigger than $Size bytes" }
+        $in = $response.GetResponseStream()
+        $out = [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        try {
+            $buffer = [byte[]]::new(65536)
+            $total = 0L
+            while (($read = $in.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                $total += $read
+                if ($total -gt $Size) { throw "The download is bigger than $Size bytes" }
+                if ([DateTime]::UtcNow -gt $deadline) { throw "The download took longer than $Within" }
+                $out.Write($buffer, 0, $read)
+            }
+        } finally {
+            $out.Dispose()
+            $in.Dispose()
+        }
+        if ($total -ne $Size) { throw "The download is $total bytes, not $Size" }
+    } finally {
+        $response.Dispose()
+    }
+}
+
 # The download goes where only administrators can write (checked above), so
 # nothing can swap it before it runs elevated.
 $work = Join-Path $PSScriptRoot ".download-$([guid]::NewGuid())"
+$failed = $false
 try {
-    $release = Invoke-RestMethod $Api
+    $release = Invoke-RestMethod $Api -TimeoutSec $ApiTimeout -UseBasicParsing
     # Any app of the user can start the task, but only to update: never to
     # put back an older release, or this one again.
-    $latest = ConvertTo-Version $release.tag_name
-    if (-not $latest) { throw "Release $($release.tag_name) isn't a version" }
+    $tag = [string]$release.tag_name
+    $latest = ConvertTo-Version $tag
+    if (-not $latest) { throw "Release $tag isn't a version" }
     $installed = ConvertTo-Version (Get-ItemProperty $Uninstall -Name DisplayVersion).DisplayVersion
-    if (-not $installed -or $latest -le $installed) { throw "WinDict $installed is up to date" }
+    if (-not $installed) { throw "The installed version isn't known" }
+    if ($latest -le $installed) {
+        Write-Log "WinDict $installed is up to date (latest is $tag)"
+        return
+    }
     # The setup built for this PC's processor: the ARM one is marked, the
     # x64 one, which came first, isn't.
     $mark = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { '-arm64' } else { '' }
-    $name = "WinDict-$($release.tag_name)$mark-setup.exe"
-    $asset = $release.assets | Where-Object name -eq $name | Select-Object -First 1
-    if (-not $asset) { throw "Release $($release.tag_name) has no $name" }
+    $name = "WinDict-$tag$mark-setup.exe"
+    $asset = $release.assets | Where-Object name -CEQ $name | Select-Object -First 1
+    if (-not $asset) { throw "Release $tag has no $name" }
+    $size = $asset.size -as [long]
+    if (-not $size -or $size -le 0 -or $size -gt $MaxSize) {
+        throw "Release $tag's $name is $($asset.size) bytes, not up to $MaxSize"
+    }
     # GitHub publishes the SHA-256 of each file.
-    if ($asset.digest -match '^sha256:([0-9a-fA-F]{64})$') {
+    if ($asset.digest -match '^sha256:([0-9a-fA-F]{64})\z') {
         $sha256 = $Matches[1]
     } else {
-        throw "Release $($release.tag_name) has no digest for $name"
+        throw "Release $tag has no digest for $name"
     }
     New-Item -ItemType Directory $work | Out-Null
     $setup = Join-Path $work $name
-    Invoke-WebRequest $asset.browser_download_url -OutFile $setup -UseBasicParsing
+    Save-Download "$Downloads/$tag/$name" $setup $size $DownloadTimeout
     if ((Get-FileHash $setup -Algorithm SHA256).Hash -ne $sha256) {
         throw "$name was damaged in the download"
     }
     $process = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' `
         -Wait -PassThru
     if ($process.ExitCode -ne 0) { throw "$name failed ($($process.ExitCode))" }
+    Write-Log "Updated WinDict $installed to $tag"
 } catch {
-    # Nobody sees an update fail: at least WinDict comes back.
-    $target = Join-Path $PSScriptRoot 'WinDict.exe'
-    $running = Get-Process -Name WinDict, WinDict-uiaccess -ErrorAction SilentlyContinue
-    if ((Test-Path $target) -and -not $running) {
-        Start-Process $Explorer -ArgumentList "`"$target`""
+    $failed = $true
+    Write-Log "Update failed: $($_.Exception.Message)`r`n$($_.ScriptStackTrace)"
+    # Nobody sees an update fail: at least WinDict comes back, unless this
+    # user's installed copy is still running. Another copy, portable or in
+    # another user's session, doesn't count.
+    try {
+        $target = Join-Path $PSScriptRoot 'WinDict.exe'
+        $exes = @($target, (Join-Path $PSScriptRoot 'WinDict-uiaccess.exe'))
+        $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+        $running = Get-Process -Name WinDict, WinDict-uiaccess -ErrorAction SilentlyContinue |
+            Where-Object { $_.SessionId -eq $session -and $_.Path -and $exes -contains $_.Path }
+        if ((Test-Path $target) -and -not $running) {
+            Start-Process $Explorer -ArgumentList "`"$target`""
+        }
+    } catch {
+        Write-Log "WinDict couldn't be started again: $($_.Exception.Message)"
     }
 } finally {
     Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
 }
+# So Task Scheduler's Last Run Result shows it.
+if ($failed) { exit 1 }
