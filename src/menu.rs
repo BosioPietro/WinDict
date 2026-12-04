@@ -13,6 +13,7 @@ use windows_numerics::Vector3;
 
 use crate::i18n::tr;
 use crate::render::{Face, Ink, Renderer};
+use crate::screenreader;
 use crate::theme::Theme;
 use crate::ui::{self, scale, v2, v3, Animator, Frame, MARGIN};
 use crate::win::Window;
@@ -98,6 +99,22 @@ impl Entry {
         }
     }
 
+    /// What a screen reader says of the row: its label, and whether it's
+    /// ticked, for a row that can be.
+    fn spoken(&self) -> String {
+        match self.kind {
+            Kind::Command {
+                id: Command::Autostart,
+                checked,
+                ..
+            } => {
+                let state = if checked { tr().on } else { tr().off };
+                format!("{}, {state}", self.label)
+            }
+            _ => self.label.trim().to_owned(),
+        }
+    }
+
     fn separator() -> Entry {
         Entry {
             kind: Kind::Separator,
@@ -161,6 +178,8 @@ struct Row {
     top: f32,
     height: f32,
     command: Option<Command>,
+    /// What a screen reader says of it.
+    spoken: String,
 }
 
 /// The soft rectangle behind the row under the pointer or the keyboard.
@@ -219,6 +238,9 @@ pub struct Menu {
     card: (f32, f32),
     selected: Option<usize>,
     pub visible: bool,
+    /// What screen readers are told of the menu, and of the row the
+    /// keyboard moves to.
+    reader: screenreader::Card,
     /// Last, so it goes after everything shown on it.
     _window: Window,
 }
@@ -259,6 +281,7 @@ impl Menu {
             card: (0.0, 0.0),
             selected: None,
             visible: false,
+            reader: screenreader::Card::new(hwnd),
             _window: window,
         })
     }
@@ -295,6 +318,7 @@ impl Menu {
                     Kind::Command { id, .. } => Some(id),
                     _ => None,
                 },
+                spoken: entry.spoken(),
             });
             y += height;
         }
@@ -369,6 +393,9 @@ impl Menu {
         self.visible = true;
 
         self.anim.fade_in(&self.root, FADE_IN_MS, SHOW_MS)?;
+        // Named after its heading, which a screen reader hears it open on.
+        let heading = entries.first().map(Entry::spoken).unwrap_or_default();
+        self.reader.show(&heading, Some(heading.clone()));
         self.reveal_rows(&reveal)
     }
 
@@ -392,6 +419,7 @@ impl Menu {
         if let Ok(children) = self.content.Children() {
             let _ = children.RemoveAll();
         }
+        self.reader.hidden();
         self.renderer.trim();
     }
 
@@ -443,7 +471,9 @@ impl Menu {
             (Some(i), true) => commands.get((i + 1) % commands.len()),
             (Some(i), false) => commands.get((i + commands.len() - 1) % commands.len()),
         };
-        self.select(next.copied())
+        self.select(next.copied())?;
+        self.announce_selected();
+        Ok(())
     }
 
     /// Moves the keyboard selection to the first or last command.
@@ -454,7 +484,16 @@ impl Menu {
         } else {
             commands.next()
         };
-        self.select(row)
+        self.select(row)?;
+        self.announce_selected();
+        Ok(())
+    }
+
+    /// Tells a screen reader which row the keyboard moved to.
+    fn announce_selected(&self) {
+        if let Some(row) = self.selected.and_then(|i| self.rows.get(i)) {
+            self.reader.announce(&row.spoken);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -658,6 +697,19 @@ fn placement(cursor: POINT, work: RECT, size: (i32, i32), gap: i32, edge: i32) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn says_which_rows_are_ticked() {
+        let rows = entries("Ctrl+Alt+D", true, None);
+        let spoken: Vec<String> = rows.iter().map(Entry::spoken).collect();
+        assert_eq!(spoken[0], "WinDict  -  Ctrl+Alt+D");
+        let autostart = format!("{}, {}", tr().start_with_windows, tr().on);
+        assert!(spoken.contains(&autostart), "{spoken:?}");
+        assert!(spoken.contains(&tr().menu_quit.to_owned()));
+        let off = entries("Ctrl+Alt+D", false, None);
+        let off: Vec<String> = off.iter().map(Entry::spoken).collect();
+        assert!(off.contains(&format!("{}, {}", tr().start_with_windows, tr().off)));
+    }
 
     const SCREEN: RECT = RECT {
         left: 0,

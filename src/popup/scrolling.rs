@@ -60,6 +60,21 @@ impl Popup {
         }
     }
 
+    /// Up, Down, Page Up, Page Down, Home or End: scrolls the body a line,
+    /// as far as a notch of the wheel does, a page, or all the way.
+    pub fn scroll_key(&mut self, key: ui::ScrollKey) -> Result<()> {
+        if !self.scrolls() {
+            return Ok(());
+        }
+        if let ui::ScrollKey::Line(down) = key {
+            return self.scroll_line(down);
+        }
+        let (max, s) = (self.max_scroll(), self.scale);
+        let view = self.card_h - self.header_h;
+        let to = key.target(self.scroller.at, view, max, 56.0 * s);
+        self.scroll_to(to, Push::None, SCROLL_MS)
+    }
+
     /// Scrolls the body smoothly to `to`, in pixels from the top, pushed
     /// past it, over `ms`.
     pub(super) fn scroll_to(&mut self, to: f32, push: Push, ms: u64) -> Result<()> {

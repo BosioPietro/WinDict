@@ -39,6 +39,7 @@ use parts::{Arrival, Badge, Header, IconButton, IconSpec, Loader};
 pub use placement::{anchor_beside, anchor_where, centred_anchor};
 use placement::{placement, rescaled, zoomed};
 use scrolling::ScrollChrome;
+pub use selecting::TIMER_DRAG_SCROLL;
 
 // Geometry, in DIPs.
 pub(crate) const CARD_W: f32 = 384.0;
@@ -223,6 +224,9 @@ pub struct Popup {
     pinned: bool,
     /// What screen readers are told the card shows.
     reader: screenreader::Card,
+    /// The codes of the languages the card translates between, if it shows
+    /// a translation, for a screen reader to name its boxes by.
+    translating: Option<(String, String)>,
     /// Last, so it goes after everything shown on it.
     _window: Window,
 }
@@ -468,6 +472,7 @@ impl Popup {
             visible: false,
             pinned: false,
             reader: screenreader::Card::new(hwnd),
+            translating: None,
             _window: window,
         })
     }
@@ -527,9 +532,15 @@ impl Popup {
         body: Body,
         transition: Transition,
     ) -> Result<()> {
-        // What was selected goes with what it was selected in.
+        // What was selected goes with what it was selected in, and a click
+        // on what comes next isn't the second of a double click.
         self.selecting = None;
+        self.last_press = None;
         self.select(None)?;
+        self.translating = match &body {
+            Body::Translation(card) => Some((card.from.to_owned(), card.to.to_owned())),
+            _ => None,
+        };
         let rise_from = match (self.search.active, transition) {
             (false, _) => None,
             (true, Transition::Instant) => {
@@ -1018,6 +1029,7 @@ impl Popup {
     /// Shows for a moment, at the bottom of the card, that something was
     /// copied.
     pub fn show_copied(&self) -> Result<()> {
+        self.reader.announce(tr().copied);
         let card = v2(CARD_W * self.scale, self.card_h);
         self.badge
             .flash(&self.anim, &self.renderer, &self.theme, card, self.scale)
@@ -1194,8 +1206,10 @@ impl Popup {
         self.scan.hide_at_once()?;
         self.search.reset();
         self.badge.reset()?;
-        // The pointer comes back to the card afresh.
+        // The pointer comes back to the card afresh: a click on it isn't
+        // the second of a double click on the one before.
         self.pointer = None;
+        self.last_press = None;
         self.content.reset_swap()?;
         self.card_h = 0.0;
         Ok(())

@@ -1,8 +1,9 @@
-//! What screen readers are told about the card. It's drawn, not made of
-//! controls, so Narrator and the like can't read it on their own: each
-//! card's window has a UI Automation provider (what WM_GETOBJECT hands
-//! out), named after the word it shows, and what the card comes to show is
-//! read out through it as a notification, as is what Tab moves to.
+//! What screen readers are told about the card, and about the other windows
+//! WinDict draws (the settings, the introduction and the tray menu). They're
+//! drawn, not made of controls, so Narrator and the like can't read them on
+//! their own: each window has a UI Automation provider (what WM_GETOBJECT
+//! hands out), named after what it shows, and what it comes to show is read
+//! out through it as a notification, as is what Tab, or the arrows, move to.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -18,21 +19,23 @@ use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
 use crate::dictionary::capitalize;
 use crate::dictionary::Definition;
 use crate::i18n::{fill, tr};
-use crate::render::{Body, Target, Translated};
-use crate::{dicts, translate};
+use crate::render::{Body, Side, Target, Translated};
+use crate::{dicts, kaikki, offline, translate};
 
 /// What the notifications are filed under, so a newer one takes the
 /// place of an older one still being read.
 const ACTIVITY: &str = "WinDict.Card";
 
 thread_local! {
-    /// Each card window's provider, for WM_GETOBJECT, which can come while
-    /// the app is busy elsewhere up the stack.
+    /// Each window's provider, for WM_GETOBJECT, which can come while the
+    /// app is busy elsewhere up the stack. Providers are made, read and let
+    /// go of on the UI thread only, which COM calls them back on.
     static PROVIDERS: RefCell<HashMap<isize, IRawElementProviderSimple>> =
         RefCell::new(HashMap::new());
 }
 
-/// A card window as screen readers see it, for as long as it's there.
+/// A window WinDict draws (a card, the settings, the introduction or the
+/// tray menu) as screen readers see it, for as long as it's there.
 pub struct Card {
     hwnd: HWND,
     provider: IRawElementProviderSimple,
@@ -97,6 +100,19 @@ impl Card {
                 &BSTR::from(ACTIVITY),
             );
         }
+    }
+
+    /// Has `text` read out even if it's what was read out last: what a key
+    /// did, or moved to, which the user may well do twice running.
+    pub fn announce(&self, text: &str) {
+        self.last.borrow_mut().clear();
+        self.say(text);
+    }
+
+    /// Renames the window, for screen readers that look it up, without
+    /// reading anything out.
+    pub fn rename(&self, name: &str) {
+        name.clone_into(&mut self.name.borrow_mut());
     }
 
     /// The window has been shown, and UI Automation has had time to take it
@@ -198,6 +214,11 @@ pub fn spoken(body: &Body) -> Option<String> {
         Body::Gloss(gloss) => {
             out.push(translate::name(&gloss.language));
             out.push(gloss.text.clone());
+            // What's underlined can't be heard: they're listed after it.
+            let words: Vec<&str> = gloss.words().collect();
+            if !words.is_empty() {
+                out.push(format!("{}: {}", tr().uncommon_words, words.join(", ")));
+            }
         }
     }
     Some(sentences(out))
@@ -222,22 +243,79 @@ fn meanings(def: &Definition) -> Vec<String> {
     out
 }
 
+/// What a link or button's name depends on, besides what it does.
+#[derive(Clone, Copy, Default)]
+pub struct Context<'a> {
+    /// Whether the card is pinned, which the pin button undoes.
+    pub pinned: bool,
+    /// The codes of the languages the card, or the search box, translates
+    /// from and into, if it does.
+    pub languages: Option<(&'a str, &'a str)>,
+}
+
 /// What the link or button Tab moved to reads as, if it has a name of its
-/// own: a word, a web address, or what the button does.
-pub fn spoken_target(target: &Target, pinned: bool) -> Option<String> {
+/// own: a word, the site a link goes to, a language, or what the button
+/// does.
+pub fn spoken_target(target: &Target, cx: Context) -> Option<String> {
+    let language = |code: &str| translate::name(code);
     Some(match target {
         Target::Word(word) => word.clone(),
-        Target::Url(url) => url.clone(),
+        Target::Url(url) => link_name(url),
         Target::Translate => tr().translate_tip.into(),
         Target::Wikipedia => tr().wikipedia_tip.into(),
         Target::Speak => tr().speak_tip.into(),
         Target::Back => tr().back_tip.into(),
-        Target::Pin if pinned => tr().unpin_tip.into(),
+        Target::Pin if cx.pinned => tr().unpin_tip.into(),
         Target::Pin => tr().pin_tip.into(),
         Target::Scan => tr().scan_tip.into(),
         Target::Swap => tr().swap_tip.into(),
-        Target::Language(_) | Target::Interface | Target::Pick(_) | Target::Confirm => return None,
+        Target::Interface => tr().language.into(),
+        Target::Pick(code) => language(code),
+        Target::Language(side) => {
+            let (from, to) = cx.languages?;
+            let (template, code) = match side {
+                Side::From => (tr().translate_from, from),
+                Side::To => (tr().translate_into, to),
+            };
+            fill(template, &[("language", &language(code))])
+        }
+        Target::Confirm => {
+            let (_, to) = cx.languages?;
+            fill(tr().translate_into, &[("language", &language(to))])
+        }
     })
+}
+
+/// What a link to `url` reads as: the dictionary, or the site, it goes to,
+/// as the card names it, rather than the address spelled out.
+pub fn link_name(url: &str) -> String {
+    let host = url
+        .split_once("://")
+        .map_or(url, |(_, rest)| rest)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if let Some(edition) = kaikki::EDITIONS.iter().find(|e| e.host == host) {
+        return edition.source.to_owned();
+    }
+    let on = |site: &str| host == site || host.ends_with(&format!(".{site}"));
+    if on("wiktionary.org") {
+        return crate::dictionary::WIKTIONARY.to_owned();
+    }
+    if on("wikipedia.org") {
+        return tr().wikipedia.to_owned();
+    }
+    if on("translate.google.com") {
+        return translate::GOOGLE.to_owned();
+    }
+    if on("translated.net") {
+        return translate::MYMEMORY.to_owned();
+    }
+    if let Some(name) = offline::link_source(url) {
+        return name;
+    }
+    host.strip_prefix("www.").unwrap_or(&host).to_owned()
 }
 
 /// `parts` as one text, each ended like a sentence so that they're read
@@ -429,13 +507,93 @@ mod tests {
 
     #[test]
     fn names_what_tab_moves_to() {
+        let card = Context::default();
+        let pinned = Context {
+            pinned: true,
+            ..card
+        };
         assert_eq!(
-            spoken_target(&Target::Word("run".into()), false).unwrap(),
+            spoken_target(&Target::Word("run".into()), card).unwrap(),
             "run"
         );
-        assert_eq!(spoken_target(&Target::Pin, false).unwrap(), tr().pin_tip);
-        assert_eq!(spoken_target(&Target::Pin, true).unwrap(), tr().unpin_tip);
-        assert_eq!(spoken_target(&Target::Confirm, false), None);
+        assert_eq!(spoken_target(&Target::Pin, card).unwrap(), tr().pin_tip);
+        assert_eq!(spoken_target(&Target::Pin, pinned).unwrap(), tr().unpin_tip);
+        // A language's box and the button that confirms say which language.
+        assert_eq!(spoken_target(&Target::Confirm, card), None);
+        let translating = Context {
+            languages: Some(("en", "it")),
+            ..card
+        };
+        let from = spoken_target(&Target::Language(Side::From), translating).unwrap();
+        assert_eq!(from, "Translate from English");
+        let to = spoken_target(&Target::Language(Side::To), translating).unwrap();
+        assert_eq!(to, "Translate into Italiano");
+        assert_eq!(spoken_target(&Target::Confirm, translating).unwrap(), to);
+        assert_eq!(
+            spoken_target(&Target::Pick("de".into()), card).unwrap(),
+            "Deutsch"
+        );
+        assert_eq!(spoken_target(&Target::Swap, card).unwrap(), tr().swap_tip);
+        assert_eq!(
+            spoken_target(
+                &Target::Url("https://en.wikipedia.org/wiki/Dog".into()),
+                card
+            )
+            .unwrap(),
+            "Wikipedia"
+        );
+    }
+
+    #[test]
+    fn names_links_after_their_sites() {
+        assert_eq!(
+            link_name("https://en.wiktionary.org/wiki/dog"),
+            "Wiktionary"
+        );
+        assert_eq!(
+            link_name("https://pt.m.wikipedia.org/wiki/C%C3%A3o"),
+            "Wikipedia"
+        );
+        assert_eq!(
+            link_name("https://translate.google.com/?sl=en&tl=it&text=dog"),
+            translate::GOOGLE
+        );
+        let edition = &kaikki::EDITIONS[0];
+        assert_eq!(
+            link_name(&format!("https://{}/wiki/cane", edition.host)),
+            edition.source
+        );
+        assert_eq!(link_name("https://www.example.com/dog?x=1"), "example.com");
+        assert_eq!(link_name("example.com"), "example.com");
+    }
+
+    #[test]
+    fn lists_a_passages_uncommon_words() {
+        let text = "The dog perambulated lugubriously.";
+        let at = |word: &str| {
+            let start = text.find(word).unwrap();
+            start..start + word.len()
+        };
+        let gloss = Gloss {
+            text: text.into(),
+            language: "en".into(),
+            words: vec![at("perambulated"), at("lugubriously")],
+        };
+        assert_eq!(
+            spoken(&Body::Gloss(&gloss)).unwrap(),
+            "English. The dog perambulated lugubriously. Uncommon words: perambulated, lugubriously."
+        );
+    }
+
+    #[test]
+    fn announces_what_was_said_before() {
+        // Said once, the same text isn't said again, unless it's announced:
+        // a hidden window keeps what it's to say either way.
+        let card = Card::new(HWND::default());
+        card.announce("Copied");
+        assert_eq!(card.pending.borrow().as_deref(), Some("Copied"));
+        card.rename("Settings");
+        assert_eq!(*card.name.borrow(), "Settings");
     }
 
     #[test]

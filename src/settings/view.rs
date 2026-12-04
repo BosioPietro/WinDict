@@ -1001,6 +1001,9 @@ impl Settings {
                 h: size.Y,
             };
             parts.hits.push((Hit::Info, at.offset(group_at)));
+            // Tab stops at it, before the field, for its tooltip to show.
+            let ring = at.offset(group_at).outset(px(FOCUS_OUTSET));
+            parts.stops.push((Stop::Info, ring, ring.h / 2.0));
         }
         let detail_at = v3(px(TEXT_X), text_y + title_size.Y + px(DETAIL_GAP));
         detail.visual.SetOffset(detail_at)?;

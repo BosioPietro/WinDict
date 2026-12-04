@@ -186,6 +186,39 @@ impl Renderer {
         Ok(hit.textPosition + if trailing.as_bool() { hit.length } else { 0 })
     }
 
+    /// Where the caret goes in the search box's field holding `text` when
+    /// it's clicked `x` DIPs in, in UTF-16 units.
+    pub fn query_position(&self, text: &str, x: f32) -> Result<u32> {
+        let line = self.text(text, &self.formats.query, f32::from(u16::MAX))?;
+        let (mut trailing, mut inside) = (false.into(), false.into());
+        let mut hit = DWRITE_HIT_TEST_METRICS::default();
+        unsafe { line.HitTestPoint(x, 0.0, &mut trailing, &mut inside, &mut hit)? };
+        Ok(hit.textPosition + if trailing.as_bool() { hit.length } else { 0 })
+    }
+
+    /// Where what's selected of a settings field holding `text`, from and
+    /// to UTF-16 units in, runs across it: from and to how many DIPs in.
+    pub fn field_span(&self, text: &str, (from, to): (u32, u32)) -> Result<(f32, f32)> {
+        let line = self.text(text, &self.formats.setting, f32::from(u16::MAX))?;
+        let x_at = |at: u32| -> Result<f32> {
+            let (mut x, mut y) = (0.0, 0.0);
+            let mut hit = DWRITE_HIT_TEST_METRICS::default();
+            unsafe { line.HitTestTextPosition(at, false, &mut x, &mut y, &mut hit)? };
+            Ok(x)
+        };
+        let range = DWRITE_TEXT_RANGE {
+            startPosition: from.min(to),
+            length: from.abs_diff(to),
+        };
+        match span_of(&hit_rects(&line, range)) {
+            Some(span) => Ok(span),
+            None => {
+                let (a, b) = (x_at(from)?, x_at(to)?);
+                Ok((a.min(b), a.max(b)))
+            }
+        }
+    }
+
     /// A suggested word, its first `typed` characters (what was typed) in
     /// bold, and the word it's a form of after an arrow. `badge`, the code of
     /// its language, goes before it as its flag, when there are several, or

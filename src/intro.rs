@@ -26,7 +26,6 @@ use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::*;
 use windows_numerics::Vector3;
 
-use crate::dicts;
 use crate::hotkey;
 use crate::i18n::{fill, tr, Language};
 use crate::lang::LangCode;
@@ -41,6 +40,7 @@ use crate::ui::{
     List, Morph, Rect, Text, BUTTON_H, FOCUS_OUTSET, MARGIN,
 };
 use crate::win::{self, Window};
+use crate::{dicts, screenreader, translate};
 
 pub(crate) mod scene;
 mod view;
@@ -170,6 +170,21 @@ impl Step {
             Step::AboveStart => (tr().intro_above_start_detail, Vec::new()),
             Step::Ready => (tr().intro_ready_detail, Vec::new()),
         }
+    }
+
+    /// What a screen reader says of the step: its title, and what it says,
+    /// the keys it names spelled out.
+    fn spoken(self, shortcuts: &Shortcuts) -> String {
+        let (detail, keys) = self.detail(shortcuts);
+        let keys: Vec<(&str, String)> = keys
+            .into_iter()
+            .map(|(name, keys)| (name, keys.join("+")))
+            .collect();
+        let values: Vec<(&str, &dyn std::fmt::Display)> = keys
+            .iter()
+            .map(|(name, keys)| (*name, keys as &dyn std::fmt::Display))
+            .collect();
+        format!("{}. {}", self.title(), fill(detail, &values))
     }
 
     /// The symbol before the title, in Segoe Fluent Icons and Segoe MDL2
@@ -376,6 +391,9 @@ pub struct Intro {
     /// Whether the focus ring shows: only once the keyboard is used.
     ring: bool,
     pub visible: bool,
+    /// What screen readers are told of the window: each step as it comes,
+    /// and what the keyboard moves to.
+    reader: screenreader::Card,
     /// Last, so it goes after everything shown on it.
     _window: Window,
 }
@@ -423,6 +441,7 @@ impl Intro {
             focus: None,
             ring: false,
             visible: false,
+            reader: screenreader::Card::new(hwnd),
             _window: window,
         })
     }
@@ -468,6 +487,9 @@ impl Intro {
         unsafe {
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOP), left, top, w, h, SWP_SHOWWINDOW);
         }
+        // A screen reader hears the window's name as it takes the
+        // keyboard, then the step it opens on.
+        self.reader.announce(&self.spoken_step());
         self.visible = true;
         self.anim.fade_in(root, ui::FADE_IN_MS, SHOW_MS)?;
         if let Some(view) = &self.view {
@@ -620,7 +642,10 @@ impl Intro {
         // The pointer's in charge now: the ring goes until Tab brings it back.
         self.ring = false;
         if let Some(stop) = hit.and_then(|hit| self.stop(hit)) {
-            self.focus = Some(stop);
+            // The arrows go on from a tile or the list clicked; a button
+            // clicked keeps no focus, for Enter, with no ring to show it
+            // there, to go on to the next step rather than press it again.
+            self.focus = matches!(stop, Hit::Tile(_) | Hit::List).then_some(stop);
         }
         self.show_focus()?;
         self.show_tick_highlight()?;
@@ -644,6 +669,21 @@ impl Intro {
 
     /// A key went down.
     pub fn key(&mut self, key: VIRTUAL_KEY) -> Result<Option<Action>> {
+        let (at, before) = (self.at, self.spoken_focus());
+        let action = self.step_key(key)?;
+        // A screen reader is told where the keyboard went, or what it did
+        // there: unless it went on to another step, which it's told of.
+        let pressed = matches!(key, VK_RETURN | VK_SPACE);
+        if self.at == at && (pressed || self.spoken_focus() != before) {
+            if let Some(text) = self.spoken_focus() {
+                self.reader.announce(&text);
+            }
+        }
+        Ok(action)
+    }
+
+    /// A key went down: it acts on what has the focus, or moves it.
+    fn step_key(&mut self, key: VIRTUAL_KEY) -> Result<Option<Action>> {
         let shift = hotkey::is_held(VK_SHIFT);
         match (key, self.focus) {
             (VK_ESCAPE, _) => Ok(Some(Action::Close)),
@@ -675,7 +715,11 @@ impl Intro {
             (VK_RETURN, Some(Hit::List)) => self.activate(Hit::Next),
             (VK_LEFT, _) if self.at > 0 => self.activate(Hit::Back),
             (VK_RIGHT, _) if self.at + 1 < self.steps.len() => self.activate(Hit::Next),
-            (VK_RETURN | VK_SPACE, focus) => self.activate(focus.unwrap_or(Hit::Next)),
+            // Without the ring, nothing shows having the focus: Next does.
+            (VK_RETURN | VK_SPACE, focus) => {
+                let focus = focus.filter(|_| self.ring);
+                self.activate(focus.unwrap_or(Hit::Next))
+            }
             (VK_TAB, _) => {
                 self.step_focus(!shift)?;
                 Ok(None)
@@ -913,6 +957,8 @@ impl Intro {
         self.view = Some(view);
         built?;
         self.keep_focus();
+        // The new step's read out, as it slides in.
+        self.reader.announce(&self.spoken_step());
         self.show_switch(false)?;
         self.show_note()?;
         self.show_picker()?;
@@ -1331,9 +1377,48 @@ impl Intro {
 
     /// Names the window in the language now current, as the taskbar shows it.
     fn retitle(&self) {
+        self.reader.rename(tr().intro_title);
         unsafe {
             let _ = SetWindowTextW(self.hwnd, &HSTRING::from(tr().intro_title));
         }
+    }
+
+    /// What a screen reader says of the step that shows.
+    fn spoken_step(&self) -> String {
+        self.steps[self.at].spoken(&self.shortcuts)
+    }
+
+    /// What a screen reader says of what has the focus, if the ring shows
+    /// it: what a button does, a language, or a dictionary and whether
+    /// it's ticked.
+    fn spoken_focus(&self) -> Option<String> {
+        let on = |on: bool| if on { tr().on } else { tr().off };
+        Some(match self.focus.filter(|_| self.ring)? {
+            Hit::Close => return None,
+            Hit::Back => tr().intro_back.into(),
+            Hit::Next if self.at + 1 == self.steps.len() => tr().intro_done.into(),
+            Hit::Next if self.to_download() => tr().intro_download.into(),
+            Hit::Next => tr().intro_next.into(),
+            Hit::ShowMe => tr().intro_show_me.into(),
+            Hit::ChooseShortcut => tr().intro_choose_shortcut.into(),
+            Hit::Switch => {
+                let name = match self.steps[self.at] {
+                    Step::AboveStart => tr().intro_ui_access,
+                    _ => tr().start_with_windows,
+                };
+                format!("{name}, {}", on(self.switch_on()))
+            }
+            Hit::Tile(language) => translate::name(language.code()),
+            Hit::List | Hit::Row(_) => {
+                let at = self.tick_at.unwrap_or(0);
+                let language = *self.dictionaries().get(at)?;
+                let name = dicts::languages()
+                    .find(|&(code, _)| code == language)
+                    .map_or_else(|| translate::name(language), |(_, name)| name.to_owned());
+                let ticked = language == "en" || self.chosen.contains(&language);
+                format!("{name}, {}", on(ticked))
+            }
+        })
     }
 }
 
@@ -1347,6 +1432,22 @@ fn fitted(work: RECT, scale: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::ui::BUTTON_W;
+
+    #[test]
+    fn reads_each_step_out_with_its_keys() {
+        let shortcuts = Shortcuts {
+            lookup: "Ctrl+Alt+D".into(),
+            translate: "Ctrl+Alt+T".into(),
+        };
+        let lookup = Step::Lookup.spoken(&shortcuts);
+        assert!(lookup.starts_with(tr().intro_lookup), "{lookup}");
+        assert!(lookup.contains("Ctrl+Alt+D"), "{lookup}");
+        let translate = Step::Translate.spoken(&shortcuts);
+        assert!(translate.contains("Ctrl+Alt+T") && translate.contains("Ctrl+T"));
+        for step in Step::all(true) {
+            assert!(!step.spoken(&shortcuts).contains('{'), "{step:?}");
+        }
+    }
 
     #[test]
     fn shows_ui_access_only_where_it_can_be_had() {

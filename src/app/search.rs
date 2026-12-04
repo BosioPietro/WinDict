@@ -111,8 +111,11 @@ impl App {
             Input::Edited => {}
             Input::Enter => {
                 let popup = self.card.popup.as_ref();
-                if popup.and_then(|p| p.focused_link()) == Some(&Target::Scan) {
-                    return self.scan();
+                // On the scan button, or a language's box, it presses it.
+                match popup.and_then(|p| p.focused_link()).cloned() {
+                    Some(Target::Scan) => return self.scan(),
+                    Some(target) => return self.open_link(target),
+                    None => {}
                 }
                 let picked = popup.and_then(|p| p.suggestion());
                 return self.submit_search(picked);
@@ -122,22 +125,106 @@ impl App {
                 search.edit.paste(&pasted);
             }
             Input::SelectAll => {
-                let edit = &mut search.edit;
-                edit.select_all();
-                if let Some(popup) = self.card.popup.as_mut() {
-                    let _ =
-                        popup.set_query(edit.text(), edit.caret_utf16(), edit.selection_utf16());
+                search.edit.select_all();
+                return self.show_caret();
+            }
+            Input::Copy => {
+                let copied = search.edit.selected_text().map(str::to_owned);
+                if copied.is_some_and(|text| selection::set_clipboard_text(self.hwnd, &text)) {
+                    if let Some(popup) = self.card.popup.as_ref() {
+                        let _ = popup.show_copied();
+                    }
                 }
                 return;
+            }
+            Input::Cut => {
+                let Some(cut) = search.edit.cut() else {
+                    return;
+                };
+                if !selection::set_clipboard_text(self.hwnd, &cut) {
+                    // Not on the clipboard, so not gone either.
+                    search.edit.paste(&cut);
+                }
             }
             Input::Nothing => return,
         }
         self.refresh_search();
     }
 
+    /// Shows the caret, and what's selected, where they now are in the
+    /// search box: back in the field, so Enter looks up what's typed rather
+    /// than a suggestion the arrows went to.
+    fn show_caret(&mut self) {
+        let (Some(search), Some(popup)) = (self.card.search.as_ref(), self.card.popup.as_mut())
+        else {
+            return;
+        };
+        let edit = &search.edit;
+        let _ = popup.pick_suggestion(None);
+        let _ = popup.set_query(edit.text(), edit.caret_utf16(), edit.selection_utf16());
+    }
+
+    /// The left button down on the search box's field, at a point in window
+    /// pixels: the caret goes there, and, held, selects as it's dragged.
+    /// Returns whether it was on the field.
+    pub(super) fn press_search(&mut self, x: i32, y: i32) -> bool {
+        if self.picking().is_some() {
+            return false;
+        }
+        let (Some(search), Some(popup)) = (self.card.search.as_mut(), self.card.popup.as_ref())
+        else {
+            return false;
+        };
+        if !popup.search_at(x, y) {
+            return false;
+        }
+        let Ok(at) = popup.query_position(search.edit.text(), x) else {
+            return false;
+        };
+        // Shift extends what's selected to where it was clicked.
+        let anchor = match hotkey::is_held(VK_SHIFT) {
+            true => search.edit.anchor_utf16(),
+            false => at,
+        };
+        search.edit.select_utf16(anchor, at);
+        search.dragging = Some(anchor);
+        self.show_caret();
+        true
+    }
+
+    /// The pointer at a point in window pixels with the button down on the
+    /// search box's field: selects from where it went down to there.
+    pub(super) fn drag_search(&mut self, x: i32) {
+        let (Some(search), Some(popup)) = (self.card.search.as_mut(), self.card.popup.as_ref())
+        else {
+            return;
+        };
+        let Some(anchor) = search.dragging else {
+            return;
+        };
+        let Ok(at) = popup.query_position(search.edit.text(), x) else {
+            return;
+        };
+        if Some((anchor.min(at), anchor.max(at))) == search.edit.selection_utf16()
+            || (anchor == at && search.edit.caret_utf16() == at)
+        {
+            return;
+        }
+        search.edit.select_utf16(anchor, at);
+        self.show_caret();
+    }
+
+    /// The left button came up: the search field's selection is done.
+    /// Returns whether it had gone down on the field.
+    pub(super) fn release_search(&mut self) -> bool {
+        (self.card.search.as_mut()).is_some_and(|s| s.dragging.take().is_some())
+    }
+
     /// A key pressed in the card (WM_KEYDOWN): Up and Down pick a
-    /// suggestion, and Tab and Shift+Tab go on to the scan button; Left, Right, Home and End move the caret, by
-    /// words with Ctrl, selecting with Shift; Delete removes what's after it.
+    /// suggestion, and Tab and Shift+Tab go on through them, or the
+    /// languages' boxes, to the scan button; Left, Right, Home and End move
+    /// the caret, by words with Ctrl, selecting with Shift; Delete removes
+    /// what's after it.
     pub(super) fn on_key(&mut self, key: VIRTUAL_KEY) {
         if self.card.pinned && self.pinned_key(key) {
             return;
@@ -189,8 +276,11 @@ impl App {
         } else {
             edit.move_caret(motion)
         };
-        if moved {
-            let _ = popup.set_query(edit.text(), edit.caret_utf16(), edit.selection_utf16());
+        // Moving the caret, even where it can't go further, is back in the
+        // field: Enter looks up what's typed, not the suggestion picked.
+        let picked = popup.suggestion().is_some();
+        if moved || picked {
+            self.show_caret();
         }
     }
 

@@ -348,6 +348,7 @@ impl App {
     pub(super) fn show_picking(&mut self, focus: Option<Target>) {
         if self.card.search.is_some() {
             self.show_typed_languages();
+            self.refocus_typed(focus);
         } else {
             self.show_translation(Transition::Refine, focus);
         }
@@ -381,27 +382,49 @@ impl App {
     /// A click on the languages under the box what's to be translated is
     /// typed in: they're the user's to choose from then on.
     fn steer_typed(&mut self, target: Target) {
+        // Reached with the keyboard, the focus stays on what was pressed.
+        let keyboard = self
+            .visible_popup()
+            .is_some_and(|p| p.focused_link().is_some());
         let Some(l) = self.card.search.as_mut().and_then(|s| s.languages.as_mut()) else {
             return;
         };
-        match target {
+        let focus = match target {
             // Open the list, or close it again.
             Target::Language(side) => {
-                l.pair.toggle(side);
+                let opened = l.pair.toggle(side);
+                (!opened && keyboard).then_some(Target::Language(side))
             }
             Target::Swap => {
                 l.pair.swap();
                 l.picked = true;
+                keyboard.then_some(Target::Swap)
             }
+            // Back to the box it was picked for, as on the translation card.
             Target::Pick(language) => {
-                if l.pair.pick(language).is_none() {
+                let Some((side, _)) = l.pair.pick(language) else {
                     return;
-                }
+                };
                 l.picked = true;
+                Some(Target::Language(side))
             }
             _ => return,
-        }
+        };
         self.show_typed_languages();
+        self.refocus_typed(focus);
+    }
+
+    /// Puts the focus back on `focus`, under the search box's field, once
+    /// the languages there are drawn again, and tells a screen reader.
+    fn refocus_typed(&mut self, focus: Option<Target>) {
+        let Some(focus) = focus else {
+            return;
+        };
+        if let Some(popup) = self.card.popup.as_mut() {
+            if popup.focus_target(&focus).unwrap_or(false) {
+                popup.announce_focus();
+            }
+        }
     }
 
     /// A character typed while the list of languages is open: narrows it
@@ -423,7 +446,7 @@ impl App {
                 let pasted = hwnd.and_then(selection::clipboard_text).unwrap_or_default();
                 picking.query.paste(&pasted);
             }
-            Input::SelectAll | Input::Nothing => return,
+            Input::SelectAll | Input::Copy | Input::Cut | Input::Nothing => return,
         }
         let current = current.to_string();
         picking.refilter(&current);

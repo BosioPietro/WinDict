@@ -181,6 +181,11 @@ impl App {
                     p.announce();
                 }
             }
+            popup::TIMER_DRAG_SCROLL => {
+                if let Some(p) = app.card.popup.as_mut() {
+                    let _ = p.drag_scroll();
+                }
+            }
             _ => {}
         });
     }
@@ -221,10 +226,17 @@ impl App {
             VK_OEM_PLUS | VK_ADD if ctrl => self.zoom(Some(1)),
             VK_OEM_MINUS | VK_SUBTRACT if ctrl => self.zoom(Some(-1)),
             k if ctrl && (k.0 == b'0' as u16 || k == VK_NUMPAD0) => self.zoom(None),
-            VK_TAB => self.step_link(!hotkey::is_held(VK_SHIFT)),
-            VK_RETURN => self.open_focused_link(),
+            // The search box has a ring of its own.
+            VK_TAB if self.card.search.is_none() => self.step_link(!hotkey::is_held(VK_SHIFT)),
+            // The search box presses what has its focus as Enter is typed.
+            VK_RETURN if self.card.search.is_none() => self.open_focused_link(),
             VK_BACK => self.back(),
-            VK_UP | VK_DOWN => self.scroll_line(key == VK_DOWN),
+            // The search box's own keys pick suggestions and move the caret.
+            VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT | VK_HOME | VK_END
+                if self.card.search.is_none() =>
+            {
+                self.scroll_key(key)
+            }
             _ => return false,
         }
         true

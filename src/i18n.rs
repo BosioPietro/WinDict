@@ -181,6 +181,11 @@ strings! {
     translate_ambiguous: "\u{201C}{word}\u{201D} is a word in both {from} and {to}.",
     /// `{language}`.
     translate_into: "Translate into {language}",
+    /// What a screen reader says of the box of the language translated
+    /// from. `{language}`.
+    translate_from: "Translate from {language}",
+    /// What a screen reader says before a passage's uncommon words.
+    uncommon_words: "Uncommon words",
     translating: "Translating\u{2026}",
     translate_failed: "Couldn\u{2019}t translate it",
     /// Under "That's a lot of text", for the translation shortcut.
@@ -291,6 +296,8 @@ strings! {
     language: "Language",
     language_detail: "The language WinDict is shown in",
     off: "Off",
+    /// What a screen reader says of a switch, or a menu row, that's on.
+    on: "On",
     theme_system: "System",
     theme_light: "Light",
     theme_dark: "Dark",
@@ -743,7 +750,14 @@ mod tests {
         const SAME: &[(Language, &[&str])] = &[
             (
                 Language::Italian,
-                &["key_esc", "key_ctrl", "intro_size", "off", "wikipedia"],
+                &[
+                    "key_esc",
+                    "key_ctrl",
+                    "intro_size",
+                    "off",
+                    "on",
+                    "wikipedia",
+                ],
             ),
             (
                 Language::Spanish,

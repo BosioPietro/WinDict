@@ -312,6 +312,9 @@ pub(super) struct Search {
     /// The language of the text read off the screen into it, while there's
     /// text in it: it says better than the words what's to be translated.
     pub(super) scanned: Option<LangCode>,
+    /// The left button is down on the field, and selects from here, in
+    /// UTF-16 units, to wherever it's dragged.
+    pub(super) dragging: Option<u32>,
 }
 
 impl Search {

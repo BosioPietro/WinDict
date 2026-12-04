@@ -5,10 +5,12 @@ use crate::dictionary::MAX_LOOKUP_CHARS;
 
 // Keys that arrive as characters (WM_CHAR).
 const CTRL_A: u16 = 0x01;
+const CTRL_C: u16 = 0x03;
 const ENTER: u16 = 0x0D;
 const BACKSPACE: u16 = 0x08;
 const CTRL_BACKSPACE: u16 = 0x7F;
 const CTRL_V: u16 = 0x16;
+const CTRL_X: u16 = 0x18;
 
 /// What a typed character did.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -22,6 +24,10 @@ pub enum Input {
     /// Ctrl+A: select it all with [`LineEdit::select_all`], where the field
     /// shows a selection.
     SelectAll,
+    /// Ctrl+C: copy [`LineEdit::selected_text`] to the clipboard.
+    Copy,
+    /// Ctrl+X: cut what's selected with [`LineEdit::cut`], to the clipboard.
+    Cut,
     /// Nothing, or not yet (half of a character outside the BMP).
     Nothing,
 }
@@ -117,15 +123,20 @@ impl LineEdit {
     /// Puts the caret `at` UTF-16 units in, or at the end if that's past it.
     pub fn set_caret_utf16(&mut self, at: u32) {
         self.anchor = None;
+        self.caret = self.byte_at_utf16(at);
+    }
+
+    /// Where `at` UTF-16 units in is in the text, in bytes: at the start of
+    /// the character it's in, or the end if that's past it.
+    fn byte_at_utf16(&self, at: u32) -> usize {
         let mut units = 0;
-        self.caret = self
-            .text
+        self.text
             .char_indices()
             .find(|(_, c)| {
                 units += c.len_utf16() as u32;
                 units > at
             })
-            .map_or(self.text.len(), |(i, _)| i);
+            .map_or(self.text.len(), |(i, _)| i)
     }
 
     /// A character typed (one UTF-16 unit of WM_CHAR).
@@ -144,6 +155,8 @@ impl LineEdit {
             }
             CTRL_V => Input::Paste,
             CTRL_A => Input::SelectAll,
+            CTRL_C => Input::Copy,
+            CTRL_X => Input::Cut,
             0xD800..=0xDBFF => {
                 self.high_surrogate = Some(unit);
                 Input::Nothing
@@ -167,12 +180,49 @@ impl LineEdit {
         }
     }
 
-    /// Pastes the first line of `text` with something on it.
+    /// Pastes `text`: a field that takes no more than a lookup does takes
+    /// its first line with something on it, the word or phrase to look up;
+    /// one that takes a passage, to translate, takes all its lines, joined
+    /// with spaces, as a paragraph copied from a page breaks where it
+    /// wrapped.
     pub fn paste(&mut self, text: &str) {
-        let line = text.lines().map(str::trim).find(|l| !l.is_empty());
-        for c in line.unwrap_or_default().chars() {
+        let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+        let pasted = if self.limit > MAX_LOOKUP_CHARS {
+            lines.collect::<Vec<_>>().join(" ")
+        } else {
+            lines.next().unwrap_or_default().to_owned()
+        };
+        for c in pasted.chars() {
             self.insert(if c.is_whitespace() { ' ' } else { c });
         }
+    }
+
+    /// What's selected, if anything is.
+    pub fn selected_text(&self) -> Option<&str> {
+        let (from, to) = self.selection()?;
+        Some(&self.text[from..to])
+    }
+
+    /// Takes what's selected out, and gives it, for the clipboard.
+    pub fn cut(&mut self) -> Option<String> {
+        let cut = self.selected_text()?.to_owned();
+        self.take_selected();
+        Some(cut)
+    }
+
+    /// Where what's selected reaches back to from the caret, or else the
+    /// caret, in UTF-16 units: where Shift and a click select from.
+    pub fn anchor_utf16(&self) -> u32 {
+        let at = self.anchor.unwrap_or(self.caret);
+        self.text[..at].encode_utf16().count() as u32
+    }
+
+    /// Selects from `anchor` to `caret`, both in UTF-16 units, past the end
+    /// being the end, the caret at `caret`: as dragging over the field does.
+    pub fn select_utf16(&mut self, anchor: u32, caret: u32) {
+        let anchor = self.byte_at_utf16(anchor);
+        self.caret = self.byte_at_utf16(caret);
+        self.anchor = (anchor != self.caret).then_some(anchor);
     }
 
     /// Moves the caret. Returns whether it moved, or a selection went.
@@ -447,5 +497,55 @@ mod tests {
         assert_eq!(edit.text(), "ice creamx");
         assert_eq!(edit.type_unit(CTRL_V), Input::Paste);
         assert_eq!(edit.type_unit(ENTER), Input::Enter);
+    }
+
+    #[test]
+    fn pastes_a_whole_passage_where_one_is_taken() {
+        // A paragraph copied from a page breaks where it wrapped.
+        let mut edit = LineEdit::new("", MAX_LOOKUP_CHARS * 10);
+        edit.paste("The quick brown\r\n  fox jumps\n\n over\tthe dog.\n");
+        assert_eq!(edit.text(), "The quick brown fox jumps over the dog.");
+        // Still no more than it takes.
+        let mut edit = LineEdit::new("", MAX_LOOKUP_CHARS + 2);
+        edit.paste(&"ab\n".repeat(MAX_LOOKUP_CHARS));
+        assert_eq!(edit.text().chars().count(), MAX_LOOKUP_CHARS + 2);
+    }
+
+    #[test]
+    fn copies_and_cuts_what_is_selected() {
+        let mut edit = typed("ice cream");
+        assert_eq!(edit.type_unit(CTRL_C), Input::Copy);
+        assert_eq!(edit.type_unit(CTRL_X), Input::Cut);
+        // Nothing's selected: nothing to copy or cut, and nothing goes.
+        assert_eq!(edit.selected_text(), None);
+        assert_eq!(edit.cut(), None);
+        assert_eq!(edit.text(), "ice cream");
+        edit.extend(Motion::WordBack);
+        assert_eq!(edit.selected_text(), Some("cream"));
+        assert_eq!(edit.cut().as_deref(), Some("cream"));
+        assert_eq!(edit.text(), "ice ");
+        assert_eq!(edit.caret_utf16(), 4);
+        assert_eq!(edit.selected_text(), None);
+    }
+
+    #[test]
+    fn selects_as_the_pointer_drags() {
+        let mut edit = typed("café au lait");
+        // From after "café" back to the start, the caret where it went.
+        edit.select_utf16(4, 0);
+        assert_eq!(edit.selected_text(), Some("café"));
+        assert_eq!(edit.caret_utf16(), 0);
+        // Past the end is the end.
+        edit.select_utf16(5, 99);
+        assert_eq!(edit.selected_text(), Some("au lait"));
+        assert_eq!(edit.caret_utf16(), 12);
+        // Back where it started, nothing's selected.
+        edit.select_utf16(3, 3);
+        assert_eq!(edit.selection_utf16(), None);
+        assert_eq!(edit.caret_utf16(), 3);
+        // Inside a character outside the BMP, it's before it.
+        let mut edit = typed("a\u{1F600}b");
+        edit.select_utf16(0, 2);
+        assert_eq!(edit.selected_text(), Some("a"));
     }
 }

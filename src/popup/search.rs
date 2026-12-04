@@ -38,6 +38,11 @@ impl TypedLanguages {
         TypedLanguages { from, to, picker }
     }
 
+    /// The codes of the languages translated from and into.
+    pub(super) fn languages(&self) -> (&str, &str) {
+        (&self.from, &self.to)
+    }
+
     fn picker(&self) -> Option<(Side, Picker<'_>)> {
         self.picker.as_ref().map(|(side, p)| {
             let picker = Picker {
@@ -83,10 +88,20 @@ impl Popup {
     /// Shows `text` in the search box, the caret `at` UTF-16 units in, and
     /// what's `selected`, from where to where, likewise.
     pub fn set_query(&mut self, text: &str, at: u32, selected: Option<(u32, u32)>) -> Result<()> {
-        // Typing, or moving the caret, is back in the field.
-        self.scan.set_focused(false)?;
+        // Typing, or moving the caret, is back in the field, off the scan
+        // button and the languages' boxes.
+        if self.scan.focused() || self.content.focused().is_some() {
+            self.focus_link(None, 0)?;
+        }
         self.search
             .set_query(&self.renderer, &self.anim, &self.theme, text, at, selected)
+    }
+
+    /// Where the caret goes in the search field when it's clicked at a
+    /// point in window pixels, in UTF-16 units into `text`, what it holds.
+    pub fn query_position(&self, text: &str, x: i32) -> Result<u32> {
+        let (x, _) = self.card_point(x, 0);
+        self.search.position(&self.renderer, text, x)
     }
 
     /// Changes the search box's heading.
@@ -207,33 +222,65 @@ impl Popup {
 
     /// Picks the next suggestion down, or up.
     pub fn step_suggestion(&mut self, down: bool) -> Result<()> {
-        self.scan.set_focused(false)?;
-        self.search.step(&self.anim, down)
+        if self.search.count() == 0 {
+            return Ok(());
+        }
+        self.focus_link(None, 0)?;
+        self.search.step(&self.anim, down)?;
+        self.announce_search_stop();
+        Ok(())
     }
 
     /// Tab, or Shift+Tab with `forward` false: from the field through the
-    /// suggestions to the scan button, if it's there, and back to the field.
+    /// suggestions, or the languages' boxes under it, to the scan button,
+    /// if it's there, and back to the field.
     pub fn tab_search(&mut self, forward: bool) -> Result<()> {
-        let count = self.search.count();
-        let scan = self.scan.shown();
-        // The field is the last stop, after the scan button.
-        let stops = count + scan as usize + 1;
+        let links = self.content.stops();
+        let stops = search_stops(self.search.count(), &links, self.scan.shown());
         let at = if self.scan.focused() {
-            count
+            SearchStop::Scan
+        } else if let Some(start) = self.content.focused() {
+            SearchStop::Link(start)
         } else {
-            self.search.selected().unwrap_or(stops - 1)
+            self.search
+                .selected()
+                .map_or(SearchStop::Field, SearchStop::Row)
         };
-        let next = if forward {
-            (at + 1) % stops
-        } else {
-            (at + stops - 1) % stops
+        let next = step_ring(&stops, at, forward);
+        match next {
+            SearchStop::Row(row) => {
+                self.focus_link(None, 0)?;
+                self.search.pick(&self.anim, Some(row))?;
+            }
+            SearchStop::Link(start) => {
+                self.search.pick(&self.anim, None)?;
+                self.focus_link(Some(start), 0)?;
+            }
+            SearchStop::Scan => {
+                self.search.pick(&self.anim, None)?;
+                self.focus_button(CardButton::Scan, 0)?;
+            }
+            SearchStop::Field => {
+                self.search.pick(&self.anim, None)?;
+                self.focus_link(None, 0)?;
+            }
+        }
+        self.announce_search_stop();
+        Ok(())
+    }
+
+    /// Tells a screen reader where the arrows or Tab went in the search
+    /// box: the suggestion, the button or the box, or back to the field.
+    fn announce_search_stop(&self) {
+        if self.focused_link().is_some() {
+            return self.announce_focus();
+        }
+        let spoken = match self.search.selected() {
+            Some(row) => self.search.suggestion(row).map(str::to_owned),
+            None => Some(self.search.spoken_field()),
         };
-        self.search
-            .pick(&self.anim, (next < count).then_some(next))?;
-        if scan && next == count {
-            self.focus_button(CardButton::Scan, 0)
-        } else {
-            self.scan.set_focused(false)
+        if let Some(text) = spoken {
+            self.reader.announce(&text);
         }
     }
 
@@ -323,5 +370,74 @@ impl Popup {
         self.update_scroll_chrome(false)?;
         self.sync_tooltip();
         self.sync_swap()
+    }
+}
+
+/// Somewhere Tab stops in the search box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchStop {
+    /// The suggestion in this row.
+    Row(usize),
+    /// The language's box, or the swap button, whose link starts at this
+    /// index in the body's links.
+    Link(usize),
+    Scan,
+    Field,
+}
+
+/// Where Tab stops in the search box, in order: its `rows` of suggestions,
+/// the boxes under the field (`links`, as they start in the body's links),
+/// the scan button, if it's `scan`nable, and the field last, which Tab
+/// starts from.
+fn search_stops(rows: usize, links: &[usize], scan: bool) -> Vec<SearchStop> {
+    let mut stops: Vec<SearchStop> = (0..rows).map(SearchStop::Row).collect();
+    stops.extend(links.iter().copied().map(SearchStop::Link));
+    if scan {
+        stops.push(SearchStop::Scan);
+    }
+    stops.push(SearchStop::Field);
+    stops
+}
+
+/// The stop after `at` among `stops`, or before it, going round. From
+/// somewhere that's gone, it's as if from the field.
+fn step_ring(stops: &[SearchStop], at: SearchStop, forward: bool) -> SearchStop {
+    let n = stops.len();
+    let i = stops.iter().position(|&s| s == at).unwrap_or(n - 1);
+    let next = if forward {
+        (i + 1) % n
+    } else {
+        (i + n - 1) % n
+    };
+    stops[next]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tabs_through_suggestions_and_back_to_the_field() {
+        use SearchStop::*;
+        let stops = search_stops(2, &[], true);
+        assert_eq!(stops, [Row(0), Row(1), Scan, Field]);
+        assert_eq!(step_ring(&stops, Field, true), Row(0));
+        assert_eq!(step_ring(&stops, Row(1), true), Scan);
+        assert_eq!(step_ring(&stops, Scan, true), Field);
+        assert_eq!(step_ring(&stops, Field, false), Scan);
+        // A row that's gone is as if Tab started from the field.
+        assert_eq!(step_ring(&stops, Row(4), true), Row(0));
+    }
+
+    #[test]
+    fn tabs_through_the_languages_to_translate_between() {
+        use SearchStop::*;
+        // From, Swap and To, as the links start.
+        let stops = search_stops(0, &[0, 2, 3], false);
+        assert_eq!(stops, [Link(0), Link(2), Link(3), Field]);
+        assert_eq!(step_ring(&stops, Field, true), Link(0));
+        assert_eq!(step_ring(&stops, Link(0), true), Link(2));
+        assert_eq!(step_ring(&stops, Link(3), true), Field);
+        assert_eq!(step_ring(&stops, Link(0), false), Field);
     }
 }

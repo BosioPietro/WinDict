@@ -5,6 +5,9 @@
 use std::time::Instant;
 
 use windows::core::{Interface, Result, HSTRING};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VIRTUAL_KEY, VK_DOWN, VK_END, VK_HOME, VK_NEXT, VK_PRIOR, VK_UP,
+};
 use windows::UI::Composition::*;
 use windows_numerics::Vector3;
 
@@ -227,6 +230,49 @@ pub enum Push {
     None,
     /// Thrown as far as this from still.
     Strike(f32),
+}
+
+/// A key that scrolls: Up or Down a line, Page Up or Page Down a page, or
+/// Home or End all the way; each `true` going down, or to the end.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ScrollKey {
+    Line(bool),
+    Page(bool),
+    Edge(bool),
+}
+
+impl ScrollKey {
+    /// The scrolling `key`, if it's one.
+    pub fn of(key: VIRTUAL_KEY) -> Option<ScrollKey> {
+        Some(match key {
+            VK_UP => ScrollKey::Line(false),
+            VK_DOWN => ScrollKey::Line(true),
+            VK_PRIOR => ScrollKey::Page(false),
+            VK_NEXT => ScrollKey::Page(true),
+            VK_HOME => ScrollKey::Edge(false),
+            VK_END => ScrollKey::Edge(true),
+            _ => return None,
+        })
+    }
+
+    /// Where it scrolls content that's at `at` of `0..=max`, in a viewport
+    /// `view` tall, a line being `line`: a page keeps a line of what was
+    /// in view, as it does elsewhere in Windows.
+    pub fn target(self, at: f32, view: f32, max: f32, line: f32) -> f32 {
+        let page = (view - line).max(line);
+        let to = match self {
+            ScrollKey::Line(down) => at + if down { line } else { -line },
+            ScrollKey::Page(down) => at + if down { page } else { -page },
+            ScrollKey::Edge(end) => {
+                if end {
+                    max
+                } else {
+                    0.0
+                }
+            }
+        };
+        to.clamp(0.0, max.max(0.0))
+    }
 }
 
 /// The farthest content goes past its end, in pixels at `s` per DIP.
@@ -783,6 +829,26 @@ impl Scrollbar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_scroll_by_lines_pages_and_all_the_way() {
+        let (view, max, line) = (300.0, 1000.0, 50.0);
+        let to = |key, at| ScrollKey::of(key).unwrap().target(at, view, max, line);
+        assert_eq!(to(VK_DOWN, 100.0), 150.0);
+        assert_eq!(to(VK_UP, 20.0), 0.0);
+        // A page keeps a line of what was in view.
+        assert_eq!(to(VK_NEXT, 100.0), 350.0);
+        assert_eq!(to(VK_PRIOR, 350.0), 100.0);
+        assert_eq!(to(VK_NEXT, 900.0), max);
+        assert_eq!(to(VK_END, 0.0), max);
+        assert_eq!(to(VK_HOME, 600.0), 0.0);
+        // A viewport no taller than a line still pages by one.
+        assert_eq!(ScrollKey::Page(true).target(0.0, 30.0, max, line), line);
+        // Nothing to scroll, nowhere to go.
+        assert_eq!(ScrollKey::Edge(true).target(0.0, view, 0.0, line), 0.0);
+        let left = windows::Win32::UI::Input::KeyboardAndMouse::VK_LEFT;
+        assert_eq!(ScrollKey::of(left), None);
+    }
 
     #[test]
     fn scrolls_only_past_rounding_slack() {

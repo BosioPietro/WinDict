@@ -262,6 +262,22 @@ pub fn link(source: &str, word: &str) -> Option<String> {
     }
 }
 
+/// The name of the dictionary in use whose page `url` is, as [`link`] makes
+/// them, if it's one's.
+pub fn link_source(url: &str) -> Option<String> {
+    let starts = |template: &str| {
+        let prefix = template.split("{}").next().unwrap_or(template);
+        !prefix.is_empty() && url.starts_with(prefix)
+    };
+    match ACTIVE.read() {
+        Ok(active) if !active.is_empty() => active
+            .iter()
+            .find(|d| d.info.link.as_deref().is_some_and(starts))
+            .map(|d| d.info.name.clone()),
+        _ => starts(ENGLISH_LINK).then(|| ENGLISH_NAME.to_owned()),
+    }
+}
+
 /// An offline dictionary, embedded or read from a file.
 pub struct Dictionary {
     data: Data,

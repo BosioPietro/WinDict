@@ -262,6 +262,11 @@ impl Settings {
         let host = container(c, &root, text_at.at())?;
         host.SetSize(text_at.size())?;
         host.SetClip(&c.CreateInsetClip()?)?;
+        // Behind what's typed, across what's selected of it.
+        let selection = c.CreateSpriteVisual()?;
+        selection.SetBrush(&c.CreateColorBrushWithColor(t.selection())?)?;
+        selection.SetOpacity(0.0)?;
+        host.Children()?.InsertAtTop(&selection)?;
         let text = Text::new(c, &host)?;
         let (caret, _) = rounded(c, r, &host, Rect::default(), 0.0, t.accent)?;
         caret.SetOpacity(0.0)?;
@@ -269,6 +274,7 @@ impl Settings {
             hover,
             accent,
             text,
+            selection,
             caret,
             at: text_at.offset(at.at()),
         };

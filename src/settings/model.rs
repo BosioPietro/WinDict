@@ -316,6 +316,9 @@ pub(super) enum Stop {
     Switch(Switch),
     Choice(Choice),
     Counter(Counter),
+    /// The info symbol by the email field's name, whose tooltip shows
+    /// while it has the focus.
+    Info,
     Email,
     Select(Select),
     Swap,
@@ -335,7 +338,8 @@ impl Hit {
             Hit::Fold(fold) => Some(Stop::Fold(fold)),
             Hit::Language(i) => Some(Stop::Language(i)),
             Hit::Email => Some(Stop::Email),
-            Hit::Info | Hit::Pick(_) => None,
+            Hit::Info => Some(Stop::Info),
+            Hit::Pick(_) => None,
             Hit::Select(select) => Some(Stop::Select(select)),
             Hit::Swap => Some(Stop::Swap),
             Hit::Config => Some(Stop::Config),

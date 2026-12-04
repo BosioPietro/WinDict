@@ -151,14 +151,15 @@ pub(super) unsafe extern "system" fn main_proc(
                 HOTKEY_PREV_LINK => with_app(|app| app.step_link(false)),
                 HOTKEY_OPEN_LINK => with_app(|app| app.open_focused_link()),
                 HOTKEY_TRANSLATE => with_app(|app| app.toggle_translation()),
-                HOTKEY_SCROLL_UP => with_app(|app| app.scroll_line(false)),
-                HOTKEY_SCROLL_DOWN => with_app(|app| app.scroll_line(true)),
                 HOTKEY_COPY => with_app(|app| app.copy()),
                 HOTKEY_REPLACE => with_app(|app| app.replace_selection()),
                 HOTKEY_ZOOM_IN | HOTKEY_ZOOM_IN_PAD => with_app(|app| app.zoom(Some(1))),
                 HOTKEY_ZOOM_OUT | HOTKEY_ZOOM_OUT_PAD => with_app(|app| app.zoom(Some(-1))),
                 HOTKEY_ZOOM_RESET | HOTKEY_ZOOM_RESET_PAD => with_app(|app| app.zoom(None)),
-                id => menu_key_of(id).and_then(|key| with_app(|app| app.menu_key(key))),
+                id => match scroll_key_of(id) {
+                    Some(key) => with_app(|app| app.scroll_key(key)),
+                    None => menu_key_of(id).and_then(|key| with_app(|app| app.menu_key(key))),
+                },
             };
             LRESULT(0)
         }
@@ -445,7 +446,12 @@ pub(super) unsafe extern "system" fn popup_proc(
             LRESULT(0)
         }
         // The card's own: other timers on the window, its tooltips', aren't.
-        WM_TIMER if matches!(wparam.0, TIMER_SETTLE | TIMER_TRANSLATING | TIMER_SPOKEN) => {
+        WM_TIMER
+            if matches!(
+                wparam.0,
+                TIMER_SETTLE | TIMER_TRANSLATING | TIMER_SPOKEN | popup::TIMER_DRAG_SCROLL
+            ) =>
+        {
             with_app(|app| app.on_card_timer(hwnd, wparam.0));
             LRESULT(0)
         }
@@ -470,6 +476,9 @@ pub(super) unsafe extern "system" fn menu_proc(
     // Mouse messages carry client coordinates.
     let (x, y) = win::lparam_point(lparam);
     match msg {
+        // A screen reader asking what the menu is; see `screenreader`.
+        WM_GETOBJECT => screenreader::get_object(hwnd, wparam, lparam)
+            .unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }),
         WM_MOUSEMOVE => {
             // Ask for WM_MOUSELEAVE, to drop the highlight when the pointer goes.
             win::track_mouse_leave(hwnd);
@@ -503,6 +512,8 @@ pub(super) unsafe extern "system" fn settings_proc(
         || with_app(|app| app.settings.as_ref().is_some_and(|s| s.recording())).unwrap_or(false);
     let default = || unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     match msg {
+        // A screen reader asking what the window is; see `screenreader`.
+        WM_GETOBJECT => screenreader::get_object(hwnd, wparam, lparam).unwrap_or_else(default),
         // The header drags the window.
         WM_NCHITTEST => win::caption_hit(hwnd, lparam, default(), |x, y| {
             with_app(|app| app.settings.as_ref().is_some_and(|s| s.caption_at(x, y)))
@@ -642,6 +653,8 @@ pub(super) unsafe extern "system" fn intro_proc(
     let (x, y) = win::lparam_point(lparam);
     let default = || unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     match msg {
+        // A screen reader asking what the window is; see `screenreader`.
+        WM_GETOBJECT => screenreader::get_object(hwnd, wparam, lparam).unwrap_or_else(default),
         // The header drags the window.
         WM_NCHITTEST => win::caption_hit(hwnd, lparam, default(), |x, y| {
             with_app(|app| app.intro.as_ref().is_some_and(|i| i.caption_at(x, y))).unwrap_or(false)

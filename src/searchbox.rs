@@ -4,7 +4,7 @@
 //! the caret glides along the text, suggestions slide in under the field, and
 //! the field shakes off what can't be looked up.
 
-use windows::core::{Interface, Result, HSTRING};
+use windows::core::{Interface, Result};
 use windows::UI::Composition::*;
 use windows_numerics::{Vector2, Vector3};
 
@@ -13,7 +13,7 @@ use crate::i18n::tr;
 use crate::popup::{CARD_W, PAD_TOP, PAD_X};
 use crate::render::{Face, Ink, Renderer, QUERY_SIZE, SUGGESTION_SIZE};
 use crate::theme::Theme;
-use crate::ui::{scale, ts, v2, v3, Animator, Text, RESIZE_MS};
+use crate::ui::{self, scale, v2, v3, Animator, Text, RESIZE_MS};
 
 // Geometry, in DIPs.
 const TITLE_GAP: f32 = 10.0;
@@ -47,7 +47,6 @@ const ROW_RADIUS: f32 = 5.0;
 const REVEAL_MS: u64 = 280;
 const REVEAL_STAGGER_MS: u64 = 45;
 const UNDERLINE_MS: u64 = 380;
-const CARET_BLINK_MS: u64 = 1060;
 const CARET_GLIDE_MS: u64 = 90;
 const PLACEHOLDER_MS: u64 = 120;
 const TITLE_MS: u64 = 200;
@@ -729,15 +728,35 @@ impl SearchBox {
     }
 
     /// Picks the suggestion under the pointer, in card pixels; one that
-    /// left the card lets go of it.
+    /// left the suggestions, for the field, the footer or off the card,
+    /// lets go of it, so that Enter looks up what's typed.
     pub(crate) fn hover(&mut self, anim: &Animator, point: Option<(f32, f32)>) -> Result<()> {
-        match point {
-            Some((x, y)) => match self.row_at(x, y) {
-                Some(row) => self.select(anim, Some(row)),
-                None => Ok(()),
-            },
-            None => self.select(anim, None),
+        let row = point.and_then(|(x, y)| self.row_at(x, y));
+        self.select(anim, row)
+    }
+
+    /// The word suggestion `row` suggests, if it shows.
+    pub(crate) fn suggestion(&self, row: usize) -> Option<&str> {
+        let (word, _, _, _) = self.items.get(row).filter(|_| row < self.count)?;
+        Some(word)
+    }
+
+    /// What a screen reader says of the field: what's typed in it, or else
+    /// what it's for.
+    pub(crate) fn spoken_field(&self) -> String {
+        match self.typed.0.trim() {
+            "" => self.heading.clone(),
+            typed => typed.to_owned(),
         }
+    }
+
+    /// Where the caret goes in the field when it's clicked `x` card pixels
+    /// across, holding `text`: in UTF-16 units, before the character
+    /// nearest, as in a Windows field.
+    pub(crate) fn position(&self, renderer: &Renderer, text: &str, x: f32) -> Result<u32> {
+        let host = self.text_host.Offset()?.X;
+        let into = (x - self.field_at.X - host + self.shift) / self.scale;
+        renderer.query_position(text, into.max(0.0))
     }
 
     /// The suggestion under a point in card pixels.
@@ -938,24 +957,9 @@ impl SearchBox {
         anim.scalar(visual, "Opacity", 1.0, 100, 0, &anim.decelerate)
     }
 
-    /// Shows the caret, solid for now: blinking restarts with every
-    /// keystroke, `delay` ms from now.
+    /// Shows the caret, solid for now: blinking, as Windows has carets
+    /// blink, restarts with every keystroke, `delay` ms from now.
     fn blink(&self, anim: &Animator, delay: u64) -> Result<()> {
-        let a = anim.compositor.CreateScalarKeyFrameAnimation()?;
-        a.InsertKeyFrame(0.0, 1.0)?;
-        a.InsertKeyFrame(0.49, 1.0)?;
-        a.InsertKeyFrame(0.5, 0.0)?;
-        a.InsertKeyFrame(0.99, 0.0)?;
-        a.InsertKeyFrame(1.0, 1.0)?;
-        a.SetDuration(ts(CARET_BLINK_MS))?;
-        a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
-        if delay > 0 {
-            // Hidden until the field is in place.
-            self.caret.SetOpacity(0.0)?;
-            a.SetDelayTime(ts(delay))?;
-        } else {
-            self.caret.SetOpacity(1.0)?;
-        }
-        self.caret.StartAnimation(&HSTRING::from("Opacity"), &a)
+        ui::blink_after(&anim.compositor, &self.caret, delay)
     }
 }

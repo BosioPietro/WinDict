@@ -107,6 +107,8 @@ pub const IT: Strings = Strings {
     copied: "Copiato",
     translate_ambiguous: "\u{201C}{word}\u{201D} è una parola sia in {from} che in {to}.",
     translate_into: "Traduci in {language}",
+    translate_from: "Traduci da: {language}",
+    uncommon_words: "Parole poco comuni",
     translating: "Traduzione in corso\u{2026}",
     translate_failed: "Impossibile tradurre",
     translate_too_long: "Seleziona un testo più breve da tradurre.",

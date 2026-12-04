@@ -158,6 +158,10 @@ const HOTKEY_MENU_END: i32 = 22;
 const HOTKEY_MENU_ENTER: i32 = 23;
 const HOTKEY_MENU_SPACE: i32 = 24;
 const HOTKEY_REPLACE: i32 = 25;
+const HOTKEY_SCROLL_PAGE_UP: i32 = 26;
+const HOTKEY_SCROLL_PAGE_DOWN: i32 = 27;
+const HOTKEY_SCROLL_HOME: i32 = 28;
+const HOTKEY_SCROLL_END: i32 = 29;
 
 /// The id `shortcut` is registered with.
 fn hotkey_id(shortcut: Shortcut) -> i32 {
@@ -207,7 +211,7 @@ struct CardKeys {
     link: KeySet,
     /// Enter.
     open: KeySet,
-    /// Up and Down.
+    /// Up, Down, Page Up, Page Down, Home and End.
     scroll: KeySet,
     /// Ctrl+T.
     translate: KeySet,
@@ -263,11 +267,21 @@ const LINK_KEYS: Keys = &[
     (HOTKEY_NEXT_LINK, HOT_KEY_MODIFIERS(0), VK_TAB),
     (HOTKEY_PREV_LINK, MOD_SHIFT, VK_TAB),
 ];
-/// Held down, Up and Down keep scrolling.
+/// Held down, Up, Down, Page Up and Page Down keep scrolling; Home and End
+/// go all the way.
 const SCROLL_KEYS: Keys = &[
     (HOTKEY_SCROLL_UP, HOT_KEY_MODIFIERS(0), VK_UP),
     (HOTKEY_SCROLL_DOWN, HOT_KEY_MODIFIERS(0), VK_DOWN),
+    (HOTKEY_SCROLL_PAGE_UP, HOT_KEY_MODIFIERS(0), VK_PRIOR),
+    (HOTKEY_SCROLL_PAGE_DOWN, HOT_KEY_MODIFIERS(0), VK_NEXT),
+    (HOTKEY_SCROLL_HOME, MOD_NOREPEAT, VK_HOME),
+    (HOTKEY_SCROLL_END, MOD_NOREPEAT, VK_END),
 ];
+
+/// The key a hotkey of [`SCROLL_KEYS`] is for.
+fn scroll_key_of(id: i32) -> Option<VIRTUAL_KEY> {
+    SCROLL_KEYS.iter().find(|k| k.0 == id).map(|k| k.2)
+}
 /// The tray menu's, which never takes the keyboard: held down, Up and
 /// Down keep moving.
 const MENU_KEYS: Keys = &[
@@ -1088,6 +1102,10 @@ impl App {
     /// The pointer over the card: over the list of languages, it moves the
     /// highlight along.
     fn hover_card(&mut self, point: Option<(i32, i32)>) {
+        // Selecting in the search box's field, dragged over it.
+        if let Some((x, _)) = point {
+            self.drag_search(x);
+        }
         let Some(popup) = self.card.popup.as_mut() else {
             return;
         };
@@ -1111,6 +1129,10 @@ impl App {
     /// thumb or pages; on the text, it starts selecting it. Returns whether
     /// it was on either, for the card to follow the pointer off it.
     fn press_card(&mut self, x: i32, y: i32) -> bool {
+        // On the search box's field, it places the caret there.
+        if self.press_search(x, y) {
+            return true;
+        }
         let pressed = (self.card.popup.as_mut()).is_some_and(|p| p.press(x, y).unwrap_or(false));
         // What was selected may be gone.
         self.sync_link_keys();
@@ -1121,6 +1143,11 @@ impl App {
     /// the scrollbar or the text, and if so whether it's a click all the
     /// same.
     fn release_card(&mut self) -> Option<bool> {
+        // Placing the caret, or selecting, in the search box's field isn't
+        // a click on the card.
+        if self.release_search() {
+            return Some(false);
+        }
         let released = self.card.popup.as_mut()?.release().unwrap_or(None);
         // Ctrl+C copies what was selected.
         self.sync_link_keys();
@@ -1143,9 +1170,12 @@ impl App {
     }
 
     /// Up or Down: scrolls the card.
-    fn scroll_line(&mut self, down: bool) {
+    fn scroll_key(&mut self, key: VIRTUAL_KEY) {
+        let Some(key) = ui::ScrollKey::of(key) else {
+            return;
+        };
         if let Some(popup) = self.visible_popup_mut() {
-            let _ = popup.scroll_line(down);
+            let _ = popup.scroll_key(key);
         }
     }
 

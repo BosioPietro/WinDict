@@ -15,7 +15,8 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    GetCaretBlinkTime, SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::*;
@@ -39,7 +40,8 @@ pub use list::List;
 pub use shapes::{container, outline, rounded, Rect};
 
 pub use scroll::{
-    max_scroll, thumb_span, Glide, Push, ScrollFade, Scrollbar, Scroller, Track, CARD_ENDS,
+    max_scroll, thumb_span, Glide, Push, ScrollFade, ScrollKey, Scrollbar, Scroller, Track,
+    CARD_ENDS,
 };
 
 // Geometry, in DIPs.
@@ -192,21 +194,56 @@ pub fn text_sprite(c: &Compositor) -> Result<(SpriteVisual, CompositionSurfaceBr
     Ok((sprite, brush))
 }
 
-/// How long a caret takes to blink once.
+/// How long a caret takes to blink once, shown and hidden, when Windows
+/// can't say.
 pub const BLINK_MS: u64 = 1060;
 
-/// Makes `caret` blink: solid for the first half of each cycle, hidden for
-/// the rest, starting solid now.
+/// How long a caret takes to blink once, shown and hidden, given how long
+/// Windows has it show for (`GetCaretBlinkTime`), or nothing if it's not to
+/// blink at all: `INFINITE`, as "Text cursor" settings set it, or none.
+pub fn blink_cycle(half: u32) -> Option<u64> {
+    match half {
+        0 => Some(BLINK_MS),
+        u32::MAX => None,
+        half => Some(2 * u64::from(half)),
+    }
+}
+
+/// Makes `caret` blink as Windows has carets blink: solid for the first
+/// half of each cycle, hidden for the rest, starting solid now.
 pub fn blink(c: &Compositor, caret: &SpriteVisual) -> Result<()> {
+    blink_after(c, caret, 0)
+}
+
+/// Makes `caret` blink like [`blink`], `delay` ms from now, hidden until
+/// then; one that doesn't blink just shows then.
+pub fn blink_after(c: &Compositor, caret: &SpriteVisual, delay: u64) -> Result<()> {
+    // Zero is also what it says when it can't say.
+    let cycle = blink_cycle(unsafe { GetCaretBlinkTime() });
     let a = c.CreateScalarKeyFrameAnimation()?;
-    a.InsertKeyFrame(0.0, 1.0)?;
-    a.InsertKeyFrame(0.49, 1.0)?;
-    a.InsertKeyFrame(0.5, 0.0)?;
-    a.InsertKeyFrame(0.99, 0.0)?;
-    a.InsertKeyFrame(1.0, 1.0)?;
-    a.SetDuration(ts(BLINK_MS))?;
-    a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
-    caret.SetOpacity(1.0)?;
+    match cycle {
+        Some(cycle) => {
+            a.InsertKeyFrame(0.0, 1.0)?;
+            a.InsertKeyFrame(0.49, 1.0)?;
+            a.InsertKeyFrame(0.5, 0.0)?;
+            a.InsertKeyFrame(0.99, 0.0)?;
+            a.InsertKeyFrame(1.0, 1.0)?;
+            a.SetDuration(ts(cycle))?;
+            a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+        }
+        None => {
+            // Shown once, and kept: a finished animation holds its value.
+            a.InsertKeyFrame(1.0, 1.0)?;
+            a.SetDuration(ts(1))?;
+        }
+    }
+    if delay > 0 {
+        // Hidden until the field is in place.
+        caret.SetOpacity(0.0)?;
+        a.SetDelayTime(ts(delay))?;
+    } else {
+        caret.SetOpacity(1.0)?;
+    }
     caret.StartAnimation(&HSTRING::from("Opacity"), &a)
 }
 
@@ -738,6 +775,16 @@ impl Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blinks_as_windows_has_carets_blink() {
+        assert_eq!(blink_cycle(530), Some(1060));
+        assert_eq!(blink_cycle(250), Some(500));
+        // Not at all, as the text cursor settings can have it.
+        assert_eq!(blink_cycle(u32::MAX), None);
+        // Windows couldn't say.
+        assert_eq!(blink_cycle(0), Some(BLINK_MS));
+    }
 
     #[test]
     fn dots_come_one_by_one() {

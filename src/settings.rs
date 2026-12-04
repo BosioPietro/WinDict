@@ -44,13 +44,13 @@ use crate::lang::LangCode;
 use crate::render::{
     Align, Face, Ink, Layout, Moving, Picker, Renderer, Side, Target, PICKER_ROWS, SELECT_H,
 };
-use crate::selection;
 use crate::theme::Theme;
 use crate::ui::{
     self, scale, ts, v2, v3, Animator, Frame, List, Morph, Push, Rect, ScrollFade, Scrollbar,
     Scroller, Text, Track, FOCUS_OUTSET, MARGIN,
 };
 use crate::win::{self, Window};
+use crate::{screenreader, selection, translate};
 
 /// What the window's timer for the dots after "Waiting for Windows" is.
 pub use metrics::TIMER_DOTS;
@@ -154,6 +154,8 @@ struct FieldView {
     accent: SpriteVisual,
     /// What's typed, scrolling inside the field to keep the caret in view.
     text: Text,
+    /// Behind what's selected of it.
+    selection: SpriteVisual,
     caret: SpriteVisual,
     /// Where the host is in the scroller.
     at: Rect,
@@ -403,6 +405,9 @@ pub struct Settings {
     /// The tallest the card gets, in pixels. The window is made for that,
     /// so that it never resizes under the blurred background.
     room: f32,
+    /// What screen readers are told of the window, and of the control the
+    /// focus is on.
+    reader: screenreader::Card,
     /// Last, so it goes after everything shown on it.
     _window: Window,
 }
@@ -457,6 +462,7 @@ impl Settings {
             dots: 0,
             visible: false,
             room: 0.0,
+            reader: screenreader::Card::new(hwnd),
             _window: window,
         })
     }
@@ -640,6 +646,25 @@ impl Settings {
         if self.picking.is_some() {
             return self.picker_key(key);
         }
+        let before = self.spoken_focus();
+        let change = self.control_key(key)?;
+        // A screen reader is told what a key did to the control that has
+        // the focus: switched it, stepped it, picked another option or
+        // moved to another; or pressed it, though nothing seems to change.
+        // Not what's typed, or where the caret went, in the email field,
+        // which Tab told it of.
+        let pressed = matches!(key, VK_SPACE | VK_RETURN);
+        let editing = key != VK_TAB && self.focus == Some(Stop::Email);
+        let changed = self.spoken_focus() != before;
+        if self.picking.is_none() && !self.recording() && !editing && (pressed || changed) {
+            self.announce_focus();
+        }
+        Ok(change)
+    }
+
+    /// A key went down, neither recording nor picking a language: it acts
+    /// on the control that has the focus, or moves it, or scrolls.
+    fn control_key(&mut self, key: VIRTUAL_KEY) -> Result<Option<Change>> {
         let shift = hotkey::is_held(VK_SHIFT);
         let ctrl = hotkey::is_held(VK_CONTROL);
         // Ctrl+plus, Ctrl+minus and Ctrl+0 zoom the window, as on the card.
@@ -668,9 +693,21 @@ impl Settings {
                     VK_HOME => Motion::Start,
                     _ => Motion::End,
                 };
-                if self.email.move_caret(motion) {
+                // Selecting with Shift, as in a Windows field.
+                let moved = if shift {
+                    self.email.extend(motion)
+                } else {
+                    self.email.move_caret(motion)
+                };
+                if moved {
                     self.show_field()?;
                 }
+                None
+            }
+            // The tooltip of the info symbol shows while it has the focus,
+            // and Enter or Space shows it again once something sent it away.
+            (VK_SPACE | VK_RETURN, Some(Stop::Info)) => {
+                self.show_tip(Some(Hit::Info))?;
                 None
             }
             (VK_DELETE, Some(Stop::Email)) => {
@@ -725,9 +762,29 @@ impl Settings {
             (VK_RIGHT | VK_UP | VK_ADD | VK_OEM_PLUS, Some(Stop::Counter(c))) => {
                 self.step(c, true)?
             }
-            _ => None,
+            // What the focus doesn't take scrolls the window.
+            (key, _) => {
+                if let Some(key) = ui::ScrollKey::of(key) {
+                    self.scroll_key(key)?;
+                }
+                None
+            }
         };
         Ok(change)
+    }
+
+    /// Up, Down, Page Up, Page Down, Home or End: scrolls the window.
+    fn scroll_key(&mut self, key: ui::ScrollKey) -> Result<()> {
+        let Some(view) = &self.view else {
+            return Ok(());
+        };
+        let (max, s) = (self.max_scroll(), self.scale);
+        if max <= 0.0 {
+            return Ok(());
+        }
+        let view_h = self.card.1 - view.header_h;
+        let to = key.target(self.scroller.at, view_h, max, WHEEL_STEP * s);
+        self.scroll_to(to)
     }
 
     /// A character was typed (one UTF-16 unit of WM_CHAR): it goes in the
@@ -751,7 +808,27 @@ impl Settings {
                     self.email.paste(&text);
                 }
             }
-            Input::Enter | Input::SelectAll | Input::Nothing => return Ok(None),
+            Input::SelectAll => {
+                self.email.select_all();
+                self.show_field()?;
+                return Ok(None);
+            }
+            Input::Copy => {
+                if let Some(text) = self.email.selected_text() {
+                    selection::set_clipboard_text(self.hwnd, text);
+                }
+                return Ok(None);
+            }
+            Input::Cut => {
+                let Some(cut) = self.email.cut() else {
+                    return Ok(None);
+                };
+                if !selection::set_clipboard_text(self.hwnd, &cut) {
+                    // Not on the clipboard, so not gone either.
+                    self.email.paste(&cut);
+                }
+            }
+            Input::Enter | Input::Nothing => return Ok(None),
         }
         self.typed(&before)
     }
@@ -901,6 +978,7 @@ impl Settings {
 
     /// Names the window in the language now current, as the taskbar shows it.
     fn retitle(&self) {
+        self.reader.rename(tr().settings_window_title);
         unsafe {
             let _ = SetWindowTextW(self.hwnd, &HSTRING::from(tr().settings_window_title));
         }
@@ -1298,6 +1376,92 @@ impl Settings {
         self.show_pressed(hit)
     }
 
+    /// What a screen reader says of the control the focus ring is on, if
+    /// it shows.
+    fn spoken_focus(&self) -> Option<String> {
+        let stop = self.focus.filter(|_| self.ring)?;
+        Some(self.spoken(stop))
+    }
+
+    /// Tells a screen reader which control the focus ring is on, and how
+    /// it's set.
+    fn announce_focus(&self) {
+        if let Some(text) = self.spoken_focus() {
+            self.reader.announce(&text);
+        }
+    }
+
+    /// What a screen reader says of `stop`: its name, and how it's set.
+    fn spoken(&self, stop: Stop) -> String {
+        let config = &self.values.config;
+        let on = |on: bool| if on { tr().on } else { tr().off };
+        let title = |matches: &dyn Fn(Control) -> bool| {
+            SECTIONS
+                .iter()
+                .flat_map(|(_, rows)| rows.iter())
+                .chain(&SHORTCUT_ROWS)
+                .find(|row| matches(row.control))
+                .map_or("", Row::title)
+        };
+        let parts: Vec<String> = match stop {
+            Stop::Shortcut(shortcut) => {
+                let name = title(&|c| matches!(c, Control::Shortcut(s) if s == shortcut));
+                let keys = key_names(config.hotkey(shortcut)).join("+");
+                vec![name.into(), keys]
+            }
+            Stop::Switch(sw) => {
+                let name = title(&|c| matches!(c, Control::Switch(s) if s == sw));
+                vec![name.into(), on(self.switch(sw)).into()]
+            }
+            Stop::Choice(choice) => {
+                let name = match choice {
+                    Choice::Theme => tr().theme,
+                    Choice::Selection => tr().read_selection,
+                };
+                let chosen = choice.names().get(self.chosen(choice)).copied();
+                vec![name.into(), chosen.unwrap_or_default().into()]
+            }
+            Stop::Counter(counter) => {
+                let name = title(&|c| matches!(c, Control::Counter(k) if k == counter));
+                vec![name.into(), counter.text(self.count(counter))]
+            }
+            Stop::Info => vec![tr().email_tip.into()],
+            Stop::Email => vec![tr().mymemory_email.into(), self.email.text().into()],
+            Stop::Select(Select::Interface) => {
+                let language = translate::name(self.language(Select::Interface));
+                vec![tr().language.into(), language]
+            }
+            Stop::Select(Select::Translate(side)) => {
+                let template = match side {
+                    Side::From => tr().translate_from,
+                    Side::To => tr().translate_into,
+                };
+                let language = translate::name(self.language(Select::Translate(side)));
+                vec![i18n::fill(template, &[("language", &language)])]
+            }
+            Stop::Swap => vec![tr().swap_tip.into()],
+            Stop::Fold(fold) => {
+                let name = title(&|c| matches!(c, Control::Fold(f) if f == fold));
+                let note = match fold {
+                    Fold::Shortcuts => Note::Shortcuts,
+                    Fold::Languages => Note::Language,
+                };
+                vec![name.into(), self.notes[note as usize].0.clone()]
+            }
+            Stop::Language(i) => {
+                let name = dicts::languages().nth(i).map(|(_, name)| name);
+                vec![name.unwrap_or_default().into(), on(self.ticked(i)).into()]
+            }
+            Stop::Config => vec![tr().config_link.into()],
+        };
+        let parts: Vec<&str> = parts
+            .iter()
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
+            .collect();
+        parts.join(", ")
+    }
+
     /// Moves the focus ring to the next (or previous) control, going round.
     fn step_focus(&mut self, forward: bool) -> Result<()> {
         let Some(view) = &self.view else {
@@ -1319,7 +1483,14 @@ impl Settings {
         let (stop, rect) = stops[next];
         (self.focus, self.ring) = (Some(stop), true);
         self.show_focus(true)?;
-        self.scroll_into_view(rect)
+        self.scroll_into_view(rect)?;
+        // The info symbol's tooltip shows while it has the focus, once it's
+        // scrolled into view.
+        let info = (stop == Stop::Info).then_some(Hit::Info);
+        if info.is_some() || self.has_tip(Some(Hit::Info)) {
+            self.show_tip(info)?;
+        }
+        Ok(())
     }
 }
 

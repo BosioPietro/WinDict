@@ -310,7 +310,23 @@ impl Settings {
         v.caret.SetSize(v2(caret_w, (caret.height * s).round()))?;
         v.caret
             .SetOffset(v3((x - shift).round(), y + (caret.top * s).round()))?;
-        if self.editing() {
+        // What's selected shows on the selection's color, with no caret, as
+        // in a Windows field.
+        let selected = self.email.selection_utf16();
+        if let Some(range) = selected {
+            let (from, to) = r.field_span(self.email.text(), range)?;
+            let (from, to) = ((from * s).round(), (to * s).round());
+            v.selection
+                .SetOffset(v3(from - shift, y + (caret.top * s).round()))?;
+            v.selection
+                .SetSize(v2(to - from, (caret.height * s).round()))?;
+        }
+        let shown = selected.is_some() && self.editing();
+        v.selection.SetOpacity(if shown { 1.0 } else { 0.0 })?;
+        if shown {
+            Animator::stop(&v.caret, &["Opacity"]);
+            v.caret.SetOpacity(0.0)?;
+        } else if self.editing() {
             self.blink()?;
         }
         Ok(())
@@ -330,7 +346,13 @@ impl Settings {
         let (anim, v, editing) = (&self.anim, &view.field, self.editing());
         let line = if editing { 1.0 } else { 0.0 };
         anim.scalar(&v.accent, "Opacity", line, HOVER_MS, 0, &anim.decelerate)?;
-        if editing {
+        // What's selected shows only while it's typed in, without a caret.
+        let selected = editing && self.email.selection_utf16().is_some();
+        v.selection.SetOpacity(if selected { 1.0 } else { 0.0 })?;
+        if selected {
+            Animator::stop(&v.caret, &["Opacity"]);
+            v.caret.SetOpacity(0.0)
+        } else if editing {
             self.blink()
         } else {
             Animator::stop(&v.caret, &["Opacity"]);

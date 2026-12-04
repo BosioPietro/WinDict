@@ -74,14 +74,28 @@ impl Popup {
             (Some(i), false) => (i + n - 1) % n,
         };
         self.go_to(current, stops[next])?;
-        // A screen reader can't see the ring: it's told what it's on.
+        self.announce_focus();
+        Ok(())
+    }
+
+    /// A screen reader can't see the ring: it's told what it's on.
+    pub fn announce_focus(&self) {
+        // The search box's own, while it shows, or else the translation's.
+        let languages = match (&self.search_languages, &self.translating) {
+            (Some(typed), _) if self.search.active => Some(typed.languages()),
+            (_, Some((from, to))) if !self.search.active => Some((from.as_str(), to.as_str())),
+            _ => None,
+        };
+        let cx = screenreader::Context {
+            pinned: self.pinned,
+            languages,
+        };
         if let Some(name) = self
             .focused_link()
-            .and_then(|t| screenreader::spoken_target(t, self.pinned))
+            .and_then(|t| screenreader::spoken_target(t, cx))
         {
-            self.reader.say(&name);
+            self.reader.announce(&name);
         }
-        Ok(())
     }
 
     /// Rings `to`, which the ring glides to from `from`. Between a button
