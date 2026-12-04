@@ -581,11 +581,14 @@ impl ScrollFade {
                 stop.SetColor(to)?;
                 continue;
             }
-            if stop.Color()? == to {
+            let from = stop.Color()?;
+            if from == to {
                 continue;
             }
-            // From wherever it is now.
+            // From where it was headed: the color is set to `to` below, before
+            // the animation starts, so it can't be left to start from there.
             let a = anim.compositor.CreateColorKeyFrameAnimation()?;
+            a.InsertKeyFrame(0.0, from)?;
             a.InsertKeyFrameWithEasingFunction(1.0, to, &anim.decelerate)?;
             a.SetDuration(span(FADE_MS))?;
             stop.SetColor(to)?;
