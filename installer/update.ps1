@@ -39,9 +39,52 @@ $env:PSModulePath = @(
 $Explorer = Join-Path ([Environment]::GetFolderPath('Windows')) 'explorer.exe'
 $Task = 'WinDict Update'
 
+# Whether only administrators, SYSTEM and TrustedInstaller can change what's
+# in the folder: nobody else can write to it, delete or rename it, change
+# its permissions or take it over, nor delete, rename or take over a folder
+# it's in. A folder that's a link to another fails, as does any doubt.
+function Test-AdminOnlyFolder([string]$Path) {
+    $trusted = @(
+        'S-1-5-18'      # SYSTEM
+        'S-1-5-32-544'  # Administrators
+        'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'  # TrustedInstaller
+    )
+    $sid = [Security.Principal.SecurityIdentifier]
+    # WriteData, AppendData, DeleteSubdirectoriesAndFiles, Delete,
+    # ChangePermissions, TakeOwnership, GENERIC_ALL, GENERIC_WRITE.
+    $mask = 0x2 -bor 0x4 -bor 0x40 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x10000000 -bor 0x40000000
+    # On the folders it's in, creating things beside it is harmless.
+    $parentMask = 0x40 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x10000000
+    try {
+        $dir = [IO.DirectoryInfo]::new([IO.Path]::GetFullPath($Path))
+        while ($dir) {
+            if (-not $dir.Exists) { return $false }
+            if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
+            $acl = $dir.GetAccessControl()
+            if ($trusted -notcontains $acl.GetOwner($sid).Value) { return $false }
+            foreach ($rule in $acl.GetAccessRules($true, $true, $sid)) {
+                if ($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) { continue }
+                if ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) { continue }
+                if ($trusted -contains $rule.IdentityReference.Value) { continue }
+                if ([int]$rule.FileSystemRights -band $mask) { return $false }
+            }
+            $dir = $dir.Parent
+            $mask = $parentMask
+        }
+        return $true
+    } catch {
+        return $false
+    }
+}
+
 if ($Unregister) {
     Unregister-ScheduledTask -TaskName $Task -Confirm:$false -ErrorAction SilentlyContinue
     return
+}
+# The task runs this script elevated, and downloads the setup beside it:
+# never from a folder others than administrators can change.
+if (-not (Test-AdminOnlyFolder $PSScriptRoot)) {
+    throw "Users other than administrators can change $PSScriptRoot, so WinDict can't update itself from there."
 }
 if ($Register) {
     $powershell = Join-Path $System 'WindowsPowerShell\v1.0\powershell.exe'
@@ -74,8 +117,8 @@ function ConvertTo-Version([string]$Tag) {
     return $null
 }
 
-# The download goes where only administrators can write, so nothing can swap
-# it before it runs elevated.
+# The download goes where only administrators can write (checked above), so
+# nothing can swap it before it runs elevated.
 $work = Join-Path $PSScriptRoot ".download-$([guid]::NewGuid())"
 try {
     $release = Invoke-RestMethod $Api

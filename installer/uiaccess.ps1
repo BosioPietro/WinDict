@@ -52,6 +52,44 @@ $Exe = Join-Path $PSScriptRoot 'WinDict-uiaccess.exe'
 $Key = 'HKLM:\Software\WinDict'
 $Subject = 'CN=WinDict Local Code Signing'
 
+# Whether only administrators, SYSTEM and TrustedInstaller can change what's
+# in the folder: nobody else can write to it, delete or rename it, change
+# its permissions or take it over, nor delete, rename or take over a folder
+# it's in. A folder that's a link to another fails, as does any doubt.
+function Test-AdminOnlyFolder([string]$Path) {
+    $trusted = @(
+        'S-1-5-18'      # SYSTEM
+        'S-1-5-32-544'  # Administrators
+        'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'  # TrustedInstaller
+    )
+    $sid = [Security.Principal.SecurityIdentifier]
+    # WriteData, AppendData, DeleteSubdirectoriesAndFiles, Delete,
+    # ChangePermissions, TakeOwnership, GENERIC_ALL, GENERIC_WRITE.
+    $mask = 0x2 -bor 0x4 -bor 0x40 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x10000000 -bor 0x40000000
+    # On the folders it's in, creating things beside it is harmless.
+    $parentMask = 0x40 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x10000000
+    try {
+        $dir = [IO.DirectoryInfo]::new([IO.Path]::GetFullPath($Path))
+        while ($dir) {
+            if (-not $dir.Exists) { return $false }
+            if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
+            $acl = $dir.GetAccessControl()
+            if ($trusted -notcontains $acl.GetOwner($sid).Value) { return $false }
+            foreach ($rule in $acl.GetAccessRules($true, $true, $sid)) {
+                if ($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) { continue }
+                if ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) { continue }
+                if ($trusted -contains $rule.IdentityReference.Value) { continue }
+                if ([int]$rule.FileSystemRights -band $mask) { return $false }
+            }
+            $dir = $dir.Parent
+            $mask = $parentMask
+        }
+        return $true
+    } catch {
+        return $false
+    }
+}
+
 function Remove-WinDictCertificates {
     Get-ChildItem Cert:\LocalMachine\Root, Cert:\LocalMachine\TrustedPublisher |
         Where-Object Subject -eq $Subject |
@@ -79,6 +117,12 @@ if (-not ($Enable -or $Resign)) { throw 'Pass -Enable, -Resign or -Disable.' }
 if ($Resign) {
     $on = Get-ItemProperty $Key -Name UIAccess -ErrorAction SilentlyContinue
     if (-not $on -or $on.UIAccess -ne 1) { return }
+}
+# What's signed and the certificate the machine trusts are both in this
+# folder: never one others than administrators can change. Windows grants
+# UI access only in such a folder anyway.
+if (-not (Test-AdminOnlyFolder $PSScriptRoot)) {
+    throw "Users other than administrators can change $PSScriptRoot, so WinDict can't have UI access there."
 }
 if (-not (Test-Path $Exe)) { throw "Executable not found: $Exe" }
 

@@ -46,6 +46,8 @@ AppSupportURL=https://github.com/BosioPietro/WinDict/issues
 AppUpdatesURL=https://github.com/BosioPietro/WinDict/releases
 VersionInfoVersion={#Version}
 DefaultDirName={autopf}\WinDict
+; Hidden, but /DIR= still picks the folder: PrepareToInstall refuses any
+; other, as scripts run elevated from it (IsProtectedDir).
 DisableDirPage=yes
 DisableProgramGroupPage=yes
 DisableReadyPage=yes
@@ -101,8 +103,8 @@ Name: "{autoprograms}\WinDict"; Filename: "{app}\WinDict.exe"; AppUserModelID: "
 [Run]
 ; In order, before WinDict starts again: the new WinDict-uiaccess.exe isn't
 ; signed yet. If signing fails, WinDict.exe runs without UI access instead.
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""{app}\uiaccess.ps1"" -Resign"; Flags: runhidden
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""{app}\update.ps1"" -Register"; Flags: runhidden
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""{app}\uiaccess.ps1"" -Resign"; Flags: runhidden; Check: IsProtectedDir
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""{app}\update.ps1"" -Register"; Flags: runhidden; Check: IsProtectedDir
 ; Through Explorer, so WinDict runs as the user, not elevated like Setup.
 Filename: "{win}\explorer.exe"; Parameters: """{app}\WinDict.exe"""; Description: "{cm:LaunchProgram,WinDict}"; Flags: postinstall nowait skipifsilent
 Filename: "{win}\explorer.exe"; Parameters: """{app}\WinDict.exe"""; Flags: nowait skipifnotsilent; Check: WasRunning
@@ -116,11 +118,28 @@ begin
   Result := Running;
 end;
 
+{ Whether WinDict is in Program Files\WinDict, the folder Setup picks. The
+  scripts beside it run elevated, the update task among them, and WinDict
+  gets UI access from there: nowhere a user could change them, as in a
+  folder passed with /DIR= (or WinGet's --location), is allowed. }
+function IsProtectedDir: Boolean;
+begin
+  Result := CompareText(
+    RemoveBackslashUnlessRoot(ExpandFileName(ExpandConstant('{app}'))),
+    RemoveBackslashUnlessRoot(ExpandFileName(ExpandConstant('{autopf}\WinDict')))) = 0;
+end;
+
 { Runs one of the scripts installed beside WinDict. }
 function RunScript(const Script, Params: String): Boolean;
 var
   Code: Integer;
 begin
+  if not IsProtectedDir then
+  begin
+    Log('Not running ' + Script + ': ' + ExpandConstant('{app}') + ' isn''t Program Files\WinDict');
+    Result := False;
+    Exit;
+  end;
   Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
     '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
       ExpandConstant('{app}\') + Script + '" ' + Params,
@@ -155,6 +174,12 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
+  if not IsProtectedDir then
+  begin
+    Result := 'WinDict can only be installed in ' + ExpandConstant('{autopf}\WinDict') +
+      ', where only administrators can change it, not in ' + ExpandConstant('{app}') + '.';
+    Exit;
+  end;
   Running := StopWinDict;
   Result := '';
 end;
@@ -202,12 +227,18 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Code: Integer;
 begin
   if CurUninstallStep = usUninstall then
   begin
     StopWinDict;
     RunScript('uiaccess.ps1', '-Disable');
-    RunScript('update.ps1', '-Unregister');
+    { From a folder others could change, the script isn't run: the task
+      goes without it. }
+    if not RunScript('update.ps1', '-Unregister') and not IsProtectedDir then
+      Exec(ExpandConstant('{sys}\schtasks.exe'), '/Delete /TN "WinDict Update" /F',
+        '', SW_HIDE, ewWaitUntilTerminated, Code);
     RemoveAutostart;
     RemovePath;
   end;
