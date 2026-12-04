@@ -78,7 +78,7 @@ use recent::Recent;
 use state::{
     Captured, Card, Corrected, Event, Events, Found, Glossed, Held, Installing, LanguagePair,
     Languages, Looked, Passage, Place, Query, Reading, Search, Selected, Titles, Translatable,
-    Translated, Translating, TranslationKey, Wiki,
+    Translated, Translating, TranslationKey, VoicesListing, Wiki,
 };
 
 /// The main window's class, which the update finds WinDict by.
@@ -427,6 +427,7 @@ pub struct App {
     pictures: Recent<String, Rc<[u8]>>,
     /// The voices installed, once a card has needed them, until it's gone.
     voices: Option<Voices>,
+    voices_listing: VoicesListing,
     speaker: Speaker,
     card_keys: CardKeys,
     /// The tray menu's arrows, Home, End, Enter and Space.
@@ -726,6 +727,7 @@ impl App {
             articles: Recent::new(ARTICLE_CACHE_SIZE),
             pictures: Recent::new(PICTURE_CACHE_SIZE),
             voices: None,
+            voices_listing: VoicesListing::default(),
             speaker: Speaker::default(),
             card_keys: CardKeys::new(),
             menu_keys: KeySet::new(MENU_KEYS),
@@ -970,6 +972,8 @@ impl App {
         // The capture may press Ctrl+C itself, which is the app's to read.
         self.card_keys.copy.set(self.hwnd, false);
         self.card.capturing = true;
+        // Listed while the selection is read, to be there for its card.
+        self.list_voices();
         unsafe {
             let _ = PostThreadMessageW(
                 self.capture.id,
@@ -1007,6 +1011,7 @@ impl App {
                 Event::UpdateChecked(result) => self.on_update_checked(result),
                 Event::Updated(result) => self.on_updated(result),
                 Event::UiAccess(error) => self.on_ui_access_failed(error),
+                Event::Voices(wanted, voices) => self.on_voices(wanted, voices),
             }
         }
     }
@@ -1271,7 +1276,7 @@ impl App {
             TIMER_TEARDOWN if self.card.popup.as_ref().is_some_and(|p| !p.visible) => {
                 self.card.popup = None;
                 // Read afresh next time, so that voices installed meanwhile are found.
-                self.voices = None;
+                self.forget_voices();
                 trim_working_set();
             }
             _ => {}

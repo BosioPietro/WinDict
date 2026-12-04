@@ -251,8 +251,10 @@ impl App {
                 }
                 _ => None,
             });
-        let speakable = done.and_then(|(text, to)| self.voice_for(&to).map(|v| (text, v)));
-        self.set_speakable(speakable);
+        self.offer_speech(
+            done.map(|(text, to)| vec![(text, to.to_string())])
+                .unwrap_or_default(),
+        );
         let speak = self.card.speakable.is_some();
         // The list of languages is shut: the keyboard it took goes back.
         if self

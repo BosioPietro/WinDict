@@ -300,7 +300,8 @@ fn typos(
     // Only the cells at the key's end count when all of it must match.
     let end = if whole {
         let len = key.chars().count();
-        if len > m + band {
+        // Each letter more or fewer than typed is a whole typo.
+        if len > m + band || len + band < m {
             return None;
         }
         Some(len)
@@ -502,6 +503,12 @@ mod tests {
         assert_eq!(whole("hous", "house"), Some(TYPO));
         assert_eq!(whole("emobdy", "embody"), Some(SWAP));
         assert_eq!(whole("emobdy", "embodying"), None);
+        // Too short a key is out of reach, however close its letters.
+        assert_eq!(whole("household", "house"), None);
+        assert_eq!(whole("houses", "house"), Some(TYPO));
+        assert_eq!(whole("housess", "house"), Some(2 * TYPO));
+        assert_eq!(whole("housesss", "house"), None);
+        assert_eq!(whole("abcd", ""), None);
     }
 
     #[test]

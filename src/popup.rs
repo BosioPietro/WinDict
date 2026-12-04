@@ -815,6 +815,36 @@ impl Popup {
         Ok(())
     }
 
+    /// Shows the button to say the word, by the word shown, which makes
+    /// room for it in place.
+    pub fn show_speak(&mut self) -> Result<()> {
+        if self.speak.shown() || self.search.active {
+            return Ok(());
+        }
+        let Some(mut shown) = self.shown.take().filter(|s| !s.loading) else {
+            return Ok(());
+        };
+        self.set_button(CardButton::Speak, true)?;
+        let content_w = CARD_W - 2.0 * PAD_X;
+        let [_, _, left] = buttons_x(self.wikipedia.shown(), self.translate.shown());
+        let room = CARD_W - PAD_X - left + 6.0;
+        let phonetic = shown.phonetic.as_deref();
+        let heading = (self.renderer).layout_header(
+            &shown.word,
+            phonetic,
+            content_w - room,
+            shown.indent,
+            Some(BACK_SIZE),
+            false,
+        );
+        let drawn = heading.and_then(|heading| {
+            shown.heading = heading;
+            self.draw_content(&shown, Transition::Refine, None)
+        });
+        self.shown = Some(shown);
+        drawn
+    }
+
     /// Shows or hides each of `buttons`, as [`Popup::set_button`] does.
     pub fn set_buttons(&mut self, buttons: &[(CardButton, bool)]) -> Result<()> {
         for &(button, shown) in buttons {

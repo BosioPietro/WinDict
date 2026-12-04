@@ -17,8 +17,10 @@ pub struct Voices(Vec<(String, HSTRING)>);
 
 impl Voices {
     /// The voices installed now, the default one first, so that it's the
-    /// one picked for its language. Empty, if they can't be listed.
+    /// one picked for its language. Empty, if they can't be listed. Called
+    /// on a thread of its own, as listing them can take a moment.
     pub fn load() -> Voices {
+        let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
         let list = || -> Result<Vec<(String, HSTRING)>> {
             let default = SpeechSynthesizer::DefaultVoice().and_then(|v| v.Id()).ok();
             let mut voices = Vec::new();
@@ -38,6 +40,15 @@ impl Voices {
             .iter()
             .find(|(voice, _)| speaks(voice, language))
             .map(|(_, id)| id)
+    }
+
+    /// The first of `wanted`, words and their languages, there's a voice
+    /// for, with that voice's id.
+    pub fn pick(&self, wanted: &[(String, String)]) -> Option<(String, HSTRING)> {
+        wanted.iter().find_map(|(word, language)| {
+            let voice = self.for_language(language)?;
+            Some((word.clone(), voice.clone()))
+        })
     }
 }
 
@@ -264,6 +275,26 @@ mod tests {
         assert!(!speaks("zh-Hant-TW", "zh-CN"));
         assert!(!speaks("zh-Hans-CN", "zh-TW"));
         assert!(!speaks("zh-HK", "zh-Hant"));
+    }
+
+    #[test]
+    fn picks_the_first_word_with_a_voice() {
+        let voices = Voices(vec![
+            ("it-IT".to_string(), HSTRING::from("elsa")),
+            ("en-US".to_string(), HSTRING::from("aria")),
+        ]);
+        let wanted = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            (pairs.iter())
+                .map(|(w, l)| (w.to_string(), l.to_string()))
+                .collect()
+        };
+        let picked = voices.pick(&wanted(&[("Haus", "de"), ("house", "en")]));
+        assert_eq!(picked, Some(("house".to_string(), HSTRING::from("aria"))));
+        let picked = voices.pick(&wanted(&[("casa", "it"), ("house", "en")]));
+        assert_eq!(picked, Some(("casa".to_string(), HSTRING::from("elsa"))));
+        assert_eq!(voices.pick(&wanted(&[("Haus", "de")])), None);
+        assert_eq!(voices.pick(&[]), None);
+        assert_eq!(Voices(Vec::new()).pick(&wanted(&[("house", "en")])), None);
     }
 
     #[test]

@@ -23,7 +23,7 @@ use crate::i18n::{self, fill, tr};
 use crate::lang::LangCode;
 use crate::translate::{self, Direction, Translation};
 use crate::wikipedia::{self, Article};
-use crate::{dicts, gloss, http, offline, online};
+use crate::{dicts, gloss, http, offline, online, pool};
 
 mod json;
 mod print;
@@ -524,29 +524,26 @@ fn gloss_text(args: &Args, config: &Config, out: &mut Printer) -> ExitCode {
     if args.online.unwrap_or(config.online_lookup) && found.iter().any(Option::is_none) {
         let _waiting = Waiting::show(tr().looking_up);
         let language = &language;
-        std::thread::scope(|scope| {
-            let lookups: Vec<_> = (words.iter().zip(&found))
-                .map(|(given, def)| {
-                    let word = dictionary::normalize(given)
-                        .ok()
-                        .filter(|_| def.is_none())?;
-                    // As the passage writes it.
-                    let written = online::Written {
-                        as_given: Some(*given),
-                        in_dictionaries: &[],
-                    };
-                    Some(scope.spawn(move || {
-                        let queries = [(language.clone(), word)];
-                        online::lookup(&queries, written, Detail::BRIEF)
-                    }))
-                })
-                .collect();
-            for (def, lookup) in found.iter_mut().zip(lookups) {
-                if let Some(Ok(Lookup::Found(online))) = lookup.map(|l| l.join()) {
-                    *def = online.only(language);
-                }
-            }
+        // A few at a time, so that the dictionaries online don't turn a
+        // long passage's words away for asking too fast.
+        let missing: Vec<(usize, &str, String)> = (words.iter().zip(&found).enumerate())
+            .filter(|(_, (_, def))| def.is_none())
+            .filter_map(|(i, (given, _))| Some((i, *given, dictionary::normalize(given).ok()?)))
+            .collect();
+        let looked_up = pool::map(&missing, pool::REQUESTS, |(_, given, word)| {
+            // As the passage writes it.
+            let written = online::Written {
+                as_given: Some(*given),
+                in_dictionaries: &[],
+            };
+            let queries = [(language.clone(), word.clone())];
+            online::lookup(&queries, written, Detail::BRIEF)
         });
+        for ((i, _, _), lookup) in missing.iter().zip(looked_up) {
+            if let Some(Lookup::Found(online)) = lookup {
+                found[*i] = online.only(language);
+            }
+        }
     }
     let glossary: Vec<(&str, Option<Definition>)> = words.into_iter().zip(found).collect();
     if args.json {

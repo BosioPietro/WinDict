@@ -420,12 +420,13 @@ impl App {
             // In the first of its languages there's a voice for.
             Body::Definition(def) => def
                 .sections()
-                .find_map(|s| self.voice_for(&s.language).map(|v| (s.word.clone(), v))),
+                .map(|s| (s.word.clone(), s.language.to_string()))
+                .collect(),
             // A passage's title is its language's name, which the button
             // would seem to say.
-            _ => None,
+            _ => Vec::new(),
         };
-        self.set_speakable(speakable);
+        self.offer_speech(speakable);
         self.card.translating = None;
         match place {
             // Pinned since it was asked for, the card stays where it is.
@@ -551,23 +552,101 @@ impl App {
         win::set_timer(popup.hwnd, TIMER_SETTLE, SETTLE_MS);
     }
 
-    /// The id of a voice saying words in `language`, if one is installed.
-    pub(super) fn voice_for(&mut self, language: &str) -> Option<HSTRING> {
+    /// The card can say the first of `wanted`, words and their languages,
+    /// there's a voice for. While the voices installed are still being
+    /// listed it says none, and the button comes once they are.
+    pub(super) fn offer_speech(&mut self, wanted: Vec<(String, String)>) {
+        let voices = self.voices();
+        let speakable = voices.and_then(|v| v.pick(&wanted));
+        let listing = voices.is_none();
+        self.set_speakable(speakable);
+        if listing {
+            self.card.unvoiced = wanted;
+        }
+    }
+
+    /// The voices installed, once they've been listed. Until then they're
+    /// listed on a thread of their own, as that can take a moment the card
+    /// shouldn't wait.
+    pub(super) fn voices(&mut self) -> Option<&Voices> {
         // A voice was found gone: those installed are listed again.
         if self.speaker.voices_changed() {
-            self.voices = None;
+            self.forget_voices();
         }
-        let voices = self.voices.get_or_insert_with(Voices::load);
-        voices.for_language(language).cloned()
+        if self.voices.is_none() {
+            self.list_voices();
+        }
+        self.voices.as_ref()
+    }
+
+    /// Lists the voices installed on a thread of its own, unless they're
+    /// listed already or being listed.
+    pub(super) fn list_voices(&mut self) {
+        let listing = self.voices_listing;
+        if self.voices.is_some() || listing.asked == Some(listing.wanted) {
+            return;
+        }
+        self.voices_listing.asked = Some(listing.wanted);
+        let (events, wanted) = (self.events.clone(), listing.wanted);
+        std::thread::spawn(move || events.send(Event::Voices(wanted, Voices::load())));
+    }
+
+    /// The voices known are forgotten, to be listed afresh when next
+    /// needed; any being listed now are not wanted anymore.
+    pub(super) fn forget_voices(&mut self) {
+        self.voices = None;
+        self.voices_listing.wanted += 1;
+    }
+
+    /// The voices installed were listed, as asked for `wanted`: the cards
+    /// waiting on them get their button to say their word.
+    pub(super) fn on_voices(&mut self, wanted: u64, voices: Voices) {
+        if self.voices_listing.asked == Some(wanted) {
+            self.voices_listing.asked = None;
+        }
+        if wanted != self.voices_listing.wanted {
+            // Forgotten meanwhile: listed again for any card still waiting.
+            if self.has_unvoiced() {
+                self.list_voices();
+            }
+            return;
+        }
+        self.voices = Some(voices);
+        self.each_card(|app| {
+            let wanted = std::mem::take(&mut app.card.unvoiced);
+            if wanted.is_empty() {
+                return;
+            }
+            app.offer_speech(wanted);
+            // A translation still on its way shows the definition yet.
+            let waiting = (app.card.translating.as_ref()).is_some_and(|t| t.waiting && !t.shown);
+            let speak = app.card.speakable.is_some() && !waiting;
+            let Some(popup) = app.card.popup.as_mut().filter(|p| p.visible) else {
+                return;
+            };
+            if speak && popup.show_speak().is_ok() {
+                app.on_resized();
+                app.sync_link_keys();
+            }
+        });
+    }
+
+    /// Whether a card is waiting on the voices to offer to say its word.
+    fn has_unvoiced(&mut self) -> bool {
+        let mut any = false;
+        self.each_card(|app| any |= !app.card.unvoiced.is_empty());
+        any
     }
 
     /// What the card can say out loud is now `speakable`: what was being
-    /// said of something else stops.
+    /// said of something else stops, and what it waited on the voices to
+    /// say is forgotten.
     pub(super) fn set_speakable(&mut self, speakable: Option<(String, HSTRING)>) {
         if self.card.speakable != speakable {
             self.speaker.stop();
         }
         self.card.speakable = speakable;
+        self.card.unvoiced.clear();
     }
 
     /// Says the word the card shows out loud, in its own language, or

@@ -22,6 +22,7 @@ use crate::offline;
 use crate::popup::{Popup, Transition};
 use crate::render::{self, Picture, Side, Target};
 use crate::selection::Selection;
+use crate::speech::Voices;
 use crate::translate::Translation;
 use crate::update::Release;
 use crate::wikipedia::Article;
@@ -256,6 +257,19 @@ pub(super) enum Event {
     /// Why UI access couldn't be turned on or off: had it been, WinDict
     /// would be restarting.
     UiAccess(installed::UiAccessError),
+    /// The voices installed, listed as asked when the voices wanted were
+    /// the ones numbered so.
+    Voices(u64, Voices),
+}
+
+/// Which listing of the voices installed is wanted, and which is under way.
+#[derive(Default, Clone, Copy)]
+pub(super) struct VoicesListing {
+    /// Counts the times the voices known were forgotten: a listing asked
+    /// for before the last of them is out of date.
+    pub(super) wanted: u64,
+    /// The listing under way, if there's one.
+    pub(super) asked: Option<u64>,
 }
 
 /// Sends [`Event`]s to the UI thread. They go through a channel, and an
@@ -462,6 +476,9 @@ pub(super) struct Card {
     /// The word the card shows, and the voice that says it, if there's one
     /// for its language.
     pub(super) speakable: Option<(String, HSTRING)>,
+    /// The words the card would say, and their languages, the first first,
+    /// while the voices installed are still being listed.
+    pub(super) unvoiced: Vec<(String, String)>,
     /// The search box, while the card shows one.
     pub(super) search: Option<Search>,
     /// The box the first word of the way back was typed in, emptied, which
@@ -500,6 +517,7 @@ impl Card {
     /// say, until something else is shown.
     pub(super) fn clear_content(&mut self) {
         (self.translatable, self.translating, self.speakable) = (None, None, None);
+        self.unvoiced.clear();
         self.passage = None;
         (self.definition, self.reading) = (None, None);
         if let Wiki::Asking(held) = &mut self.wiki {

@@ -17,6 +17,7 @@ use crate::http;
 use crate::i18n::{fill, tr};
 use crate::lang::LangCode;
 use crate::offline;
+use crate::pool;
 
 const GOOGLE_HOST: &str = "translate.googleapis.com";
 const GOOGLE_WEB_HOST: &str = "translate-pa.googleapis.com";
@@ -318,8 +319,8 @@ pub fn typed(from: Option<&str>, enabled: &[LangCode], default: (&str, &str)) ->
 /// Google first, the website's endpoint and then gtx, then MyMemory, told
 /// what a word means by `context` (its first definition), and `email`, if
 /// given, for its larger allowance. A passage longer than the services
-/// take goes in pieces of whole sentences, asked for all at once and put
-/// back together; the first that can't be translated fails the whole.
+/// take goes in pieces of whole sentences, asked for a few at a time and
+/// put back together; the first that can't be translated fails the whole.
 pub fn translate(
     text: &str,
     from: &LangCode,
@@ -331,24 +332,15 @@ pub fn translate(
     if pieces.len() <= 1 {
         return translate_piece(text, from, to, context, email);
     }
-    let results: Vec<Result<Translation, String>> = std::thread::scope(|scope| {
-        let asked: Vec<_> = pieces
-            .iter()
-            .map(|piece| scope.spawn(move || translate_piece(piece, from, to, None, email)))
-            .collect();
-        asked
-            .into_iter()
-            .map(|asking| {
-                asking
-                    .join()
-                    .unwrap_or_else(|_| Err(tr().no_translation.into()))
-            })
-            .collect()
+    // A few at a time, so that the services don't turn a long passage's
+    // pieces away for asking too fast.
+    let results = pool::map(&pieces, pool::REQUESTS, |piece| {
+        translate_piece(piece, from, to, None, email)
     });
     let mut translated = String::new();
     let mut source = None;
     for result in results {
-        let piece = result?;
+        let piece = result.unwrap_or_else(|| Err(tr().no_translation.into()))?;
         join(&mut translated, &piece.text, to);
         source.get_or_insert(piece.source);
     }

@@ -60,6 +60,7 @@ mod menu;
 mod ocr;
 mod offline;
 mod online;
+mod pool;
 mod popup;
 mod render;
 mod screenreader;
