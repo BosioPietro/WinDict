@@ -81,6 +81,11 @@ fn first_found(spellings: &[String], mut ask: impl FnMut(&str) -> Lookup) -> Loo
 /// Each is asked for the word as `written` says it's spelt there, before
 /// the lowercase it's looked up in: they tell one case from the other.
 pub fn lookup(word: &str, written: Written, detail: Detail, languages: &[LangCode]) -> Lookup {
+    // None asked for is the first, as offline.
+    let detail = Detail {
+        senses: detail.senses.max(1),
+        ..detail
+    };
     let others: Vec<LangCode> = languages
         .iter()
         .filter(|l| *l != "en" && kaikki::edition(l).is_none())
@@ -105,6 +110,7 @@ pub fn lookup(word: &str, written: Written, detail: Detail, languages: &[LangCod
                     })
                 },
                 FALLBACK_DELAY,
+                Coverage::Superset,
             )
         })
     });
@@ -127,6 +133,7 @@ pub fn lookup(word: &str, written: Written, detail: Detail, languages: &[LangCod
                         extract,
                         move || first_found(&s2, |w| pages(w, detail.senses, detail.synonyms)),
                         FALLBACK_DELAY,
+                        Coverage::Apart,
                     ),
                     None => extract(),
                 }
@@ -135,7 +142,15 @@ pub fn lookup(word: &str, written: Written, detail: Detail, languages: &[LangCod
         .collect();
     let mut results = Vec::new();
     if !others.is_empty() {
-        results.push(lookup_wiktionary(word, detail.senses, &others));
+        let mut asked: Vec<String> = Vec::new();
+        for spelling in others.iter().flat_map(|l| spellings(word, written, l)) {
+            if !asked.contains(&spelling) {
+                asked.push(spelling);
+            }
+        }
+        results.push(first_found(&asked, |w| {
+            lookup_wiktionary(w, detail.senses, &others)
+        }));
     }
     for language in own.into_iter().chain(english) {
         results.push(language.join().unwrap_or(Lookup::NotFound));
@@ -150,29 +165,43 @@ pub fn lookup(word: &str, written: Written, detail: Detail, languages: &[LangCod
 }
 
 /// One answer from the answers for each language: what was found, if
-/// anything was; else "not found", if it was definite somewhere.
+/// anything was; else the failure, if one couldn't be asked (another
+/// language not having the word says nothing of this one's); else "not
+/// found".
 fn together(results: Vec<Lookup>, languages: &[LangCode]) -> Lookup {
     let mut found = Vec::new();
-    let mut not_found = false;
     let mut failure = None;
     for result in results {
         match result {
             Lookup::Found(def) => found.push(def),
-            Lookup::NotFound => not_found = true,
-            Lookup::Failed(e) => failure = Some(e),
+            Lookup::NotFound => {}
+            Lookup::Failed(e) => failure = failure.or(Some(e)),
         }
     }
     match (dictionary::combine(found, languages), failure) {
         (Some(def), _) => Lookup::Found(def),
-        (None, Some(e)) if !not_found => Lookup::Failed(e),
-        _ => Lookup::NotFound,
+        (None, Some(e)) => Lookup::Failed(e),
+        (None, None) => Lookup::NotFound,
     }
+}
+
+/// Whether a source has every word another does, so that once it has no
+/// entry the other isn't waited on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Coverage {
+    /// The secondary has all the primary's words: the Free Dictionary API
+    /// is built from Wiktionary.
+    Superset,
+    /// Each may have words the other doesn't: the extract follows an
+    /// inflection to its base form, which a page of its own may not have.
+    Apart,
 }
 
 fn race(
     primary: impl FnOnce() -> Lookup + Send + 'static,
     secondary: impl FnOnce() -> Lookup + Send + 'static,
     delay: Duration,
+    coverage: Coverage,
 ) -> Lookup {
     // Each answer says whether it's the secondary's.
     let (tx, rx) = mpsc::channel();
@@ -215,7 +244,9 @@ fn race(
             Lookup::Failed(e) => failure = Some(e),
             // The primary can't know a word the secondary doesn't: no
             // sense waiting for it, should it hang.
-            Lookup::NotFound if from_secondary => return Lookup::NotFound,
+            Lookup::NotFound if from_secondary && coverage == Coverage::Superset => {
+                return Lookup::NotFound
+            }
             Lookup::NotFound => not_found = true,
         }
         // The primary came up empty before the delay: don't wait any longer.
@@ -316,6 +347,7 @@ fn wiktionary_definition(
     max_senses: usize,
     language: &str,
 ) -> Option<Definition> {
+    let max_senses = max_senses.max(1);
     let mut meanings: Vec<Meaning> = Vec::new();
     for entry in entries {
         let pos = part_of_speech(&entry.part_of_speech);
@@ -352,20 +384,79 @@ fn wiktionary_definition(
     })
 }
 
-/// Removes tags from the HTML snippets Wiktionary returns and decodes the
-/// few entities that show up in them.
+/// Removes tags from the HTML snippets Wiktionary returns, with what's in
+/// their `<style>` and `<script>` elements and comments, and decodes the
+/// entities that show up in them. A tag that breaks the text ("<br>",
+/// "</p>") leaves a space; a `<` that starts no tag ("x < y") stays.
 pub fn strip_html(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
     let mut out = String::with_capacity(html.len());
-    let mut in_tag = false;
-    for c in html.chars() {
-        match c {
-            '<' => in_tag = true,
-            '>' if in_tag => in_tag = false,
-            _ if !in_tag => out.push(c),
-            _ => {}
+    let mut at = 0;
+    while let Some(i) = html[at..].find('<') {
+        let start = at + i;
+        out.push_str(&html[at..start]);
+        let after = &lower[start + 1..];
+        if let Some(comment) = after.strip_prefix("!--") {
+            at = comment
+                .find("-->")
+                .map_or(html.len(), |end| html.len() - comment.len() + end + 3);
+            continue;
+        }
+        let closing = after.starts_with('/');
+        let name_from = start + 1 + usize::from(closing);
+        let name_len = lower[name_from..]
+            .find(|c: char| !c.is_ascii_alphanumeric())
+            .unwrap_or(lower.len() - name_from);
+        let name = &lower[name_from..name_from + name_len];
+        let starts_tag = name.starts_with(|c: char| c.is_ascii_alphabetic())
+            || (!closing && after.starts_with('!'));
+        let end = lower[start..].find('>').map(|e| start + e + 1);
+        let (true, Some(end)) = (starts_tag, end) else {
+            out.push('<');
+            at = start + 1;
+            continue;
+        };
+        at = end;
+        if !closing && matches!(name, "style" | "script") && !lower[start..end].ends_with("/>") {
+            // What's inside isn't text: it runs to the element's end.
+            let close = format!("</{name}");
+            at = lower[end..]
+                .find(&close)
+                .and_then(|c| lower[end + c..].find('>').map(|e| end + c + e + 1))
+                .unwrap_or(html.len());
+        } else if breaks_text(name) {
+            out.push(' ');
         }
     }
+    out.push_str(&html[at..]);
     dictionary::tidy(&decode_entities(&out))
+}
+
+/// Whether the element `name` sets its text apart from what's around it.
+fn breaks_text(name: &str) -> bool {
+    matches!(
+        name,
+        "br" | "p"
+            | "div"
+            | "li"
+            | "ul"
+            | "ol"
+            | "dl"
+            | "dt"
+            | "dd"
+            | "table"
+            | "tr"
+            | "td"
+            | "th"
+            | "hr"
+            | "blockquote"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+    )
 }
 
 /// Decodes HTML's character references, once each: `&amp;lt;` is `&lt;`.
@@ -404,6 +495,39 @@ fn entity(name: &str) -> Option<char> {
         "quot" => '"' as u32,
         "apos" => '\'' as u32,
         "amp" => '&' as u32,
+        "ndash" => 0x2013,
+        "mdash" => 0x2014,
+        "lsquo" => 0x2018,
+        "rsquo" => 0x2019,
+        "sbquo" => 0x201A,
+        "ldquo" => 0x201C,
+        "rdquo" => 0x201D,
+        "bdquo" => 0x201E,
+        "laquo" => 0xAB,
+        "raquo" => 0xBB,
+        "hellip" => 0x2026,
+        "bull" => 0x2022,
+        "middot" => 0xB7,
+        "prime" => 0x2032,
+        "Prime" => 0x2033,
+        "times" => 0xD7,
+        "divide" => 0xF7,
+        "minus" => 0x2212,
+        "plusmn" => 0xB1,
+        "deg" => 0xB0,
+        "copy" => 0xA9,
+        "reg" => 0xAE,
+        "trade" => 0x2122,
+        "sect" => 0xA7,
+        "para" => 0xB6,
+        "larr" => 0x2190,
+        "rarr" => 0x2192,
+        "harr" => 0x2194,
+        "ensp" => 0x2002,
+        "emsp" => 0x2003,
+        "thinsp" => 0x2009,
+        "zwnj" => 0x200C,
+        "zwj" => 0x200D,
         _ => match name.strip_prefix('#')? {
             hex if hex.starts_with(['x', 'X']) => u32::from_str_radix(&hex[1..], 16).ok()?,
             decimal => decimal.parse().ok()?,
@@ -413,6 +537,7 @@ fn entity(name: &str) -> Option<char> {
 }
 
 fn parse(body: &[u8], max_senses: usize, max_synonyms: usize) -> Option<Definition> {
+    let max_senses = max_senses.max(1);
     let entries: Vec<ApiEntry> = serde_json::from_slice(body).ok()?;
     let first = entries.first()?;
     let word = first.word.clone();
@@ -676,10 +801,21 @@ mod tests {
             word_of(together(vec![failed.clone(), italian], &languages)),
             "casa"
         );
+        // Another language not having it says nothing of the one that
+        // couldn't be asked.
         assert!(matches!(
             together(vec![failed.clone(), Lookup::NotFound], &languages),
+            Lookup::Failed(_)
+        ));
+        assert!(matches!(
+            together(vec![Lookup::NotFound, failed.clone()], &languages),
+            Lookup::Failed(_)
+        ));
+        assert!(matches!(
+            together(vec![Lookup::NotFound, Lookup::NotFound], &languages),
             Lookup::NotFound
         ));
+        assert!(matches!(together(Vec::new(), &languages), Lookup::NotFound));
         assert!(matches!(
             together(vec![failed], &languages),
             Lookup::Failed(_)
@@ -764,6 +900,7 @@ mod tests {
             delayed(10, found("primary")),
             delayed(0, found("secondary")),
             d,
+            Coverage::Superset,
         );
         assert_eq!(word_of(r), "primary");
     }
@@ -775,6 +912,7 @@ mod tests {
             delayed(2000, found("primary")),
             delayed(10, found("secondary")),
             d,
+            Coverage::Superset,
         );
         assert_eq!(word_of(r), "secondary");
     }
@@ -786,6 +924,7 @@ mod tests {
             delayed(0, Lookup::NotFound),
             delayed(0, found("secondary")),
             Duration::from_secs(5),
+            Coverage::Superset,
         );
         assert_eq!(word_of(r), "secondary");
         assert!(start.elapsed() < Duration::from_secs(2));
@@ -798,18 +937,21 @@ mod tests {
             delayed(0, Lookup::NotFound),
             delayed(0, Lookup::Failed("x".into())),
             d,
+            Coverage::Superset,
         );
         assert!(matches!(r, Lookup::NotFound));
         let r = race(
             delayed(0, Lookup::Failed("x".into())),
             delayed(0, Lookup::NotFound),
             d,
+            Coverage::Superset,
         );
         assert!(matches!(r, Lookup::NotFound));
         let r = race(
             delayed(0, Lookup::NotFound),
             delayed(0, Lookup::NotFound),
             d,
+            Coverage::Superset,
         );
         assert!(matches!(r, Lookup::NotFound));
         // Only when both fail is it a failure.
@@ -817,6 +959,7 @@ mod tests {
             delayed(0, Lookup::Failed("x".into())),
             delayed(0, Lookup::Failed("y".into())),
             d,
+            Coverage::Superset,
         );
         assert!(matches!(r, Lookup::Failed(_)));
     }
@@ -828,6 +971,7 @@ mod tests {
             delayed(3000, found("primary")),
             delayed(0, Lookup::NotFound),
             Duration::from_millis(10),
+            Coverage::Superset,
         );
         assert!(matches!(r, Lookup::NotFound));
         assert!(start.elapsed() < Duration::from_secs(1));
@@ -856,5 +1000,115 @@ mod tests {
         assert_eq!(def.meanings[0].antonyms, vec!["stop", "walk"]);
         assert!(def.meanings[1].antonyms.is_empty());
         assert_eq!(def.meanings[1].part_of_speech, "noun");
+    }
+
+    #[test]
+    fn strips_style_and_script_elements() {
+        // As Wiktionary's REST API embeds them in definitions.
+        assert_eq!(
+            strip_html(
+                "<style data-mw-deduplicate=\"TemplateStyles:r1\">.mw-parser-output .x{color:red}</style>a house"
+            ),
+            "a house"
+        );
+        assert_eq!(
+            strip_html("a<SCRIPT type=\"x\">if (a < b) { c(); }</Script >b"),
+            "ab"
+        );
+        assert_eq!(strip_html("a<style/>b"), "ab");
+        assert_eq!(strip_html("a<style>unclosed"), "a");
+        assert_eq!(strip_html("a<!-- <b>note</b> -->b"), "ab");
+        assert_eq!(strip_html("a<!-- unclosed"), "a");
+        assert_eq!(strip_html("<!DOCTYPE html>a"), "a");
+    }
+
+    #[test]
+    fn breaks_text_at_block_tags_and_keeps_literal_brackets() {
+        assert_eq!(strip_html("foo<br>bar"), "foo bar");
+        assert_eq!(strip_html("foo<br/>bar<BR />baz"), "foo bar baz");
+        assert_eq!(strip_html("<p>one</p><p>two</p>"), "one two");
+        assert_eq!(strip_html("<ul><li>a</li><li>b</li></ul>"), "a b");
+        // Inline tags join what they split.
+        assert_eq!(strip_html("un<b>der</b>whelm"), "underwhelm");
+        // A "<" that starts no tag is text.
+        assert_eq!(strip_html("x < y and <i>z</i>"), "x < y and z");
+        assert_eq!(strip_html("1<2"), "1<2");
+        assert_eq!(strip_html("a <= b"), "a <= b");
+        assert_eq!(strip_html("a <b"), "a <b");
+        assert_eq!(strip_html("<"), "<");
+        assert_eq!(strip_html("é<i>è</i>à"), "éèà");
+        // An escaped tag is text once decoded.
+        assert_eq!(strip_html("&lt;b&gt;"), "<b>");
+    }
+
+    #[test]
+    fn decodes_common_named_entities() {
+        assert_eq!(
+            strip_html("a&ndash;b &mdash; &ldquo;q&rdquo; &lsquo;s&rsquo; wait&hellip;"),
+            "a\u{2013}b \u{2014} \u{201C}q\u{201D} \u{2018}s\u{2019} wait\u{2026}"
+        );
+        assert_eq!(
+            strip_html("2&times;3 &minus;1 90&deg; &copy; &laquo;x&raquo;"),
+            "2\u{D7}3 \u{2212}1 90\u{B0} \u{A9} \u{AB}x\u{BB}"
+        );
+        // Names are case-sensitive, as in HTML.
+        assert_eq!(decode_entities("&NDASH;"), "&NDASH;");
+    }
+
+    #[test]
+    fn race_waits_for_a_primary_the_secondary_doesnt_cover() {
+        // The pages don't have the inflection the extract follows: their
+        // "not found" doesn't end the wait for it.
+        let r = race(
+            delayed(300, found("primary")),
+            delayed(0, Lookup::NotFound),
+            Duration::from_millis(10),
+            Coverage::Apart,
+        );
+        assert_eq!(word_of(r), "primary");
+        let r = race(
+            delayed(100, Lookup::NotFound),
+            delayed(0, Lookup::NotFound),
+            Duration::from_millis(10),
+            Coverage::Apart,
+        );
+        assert!(matches!(r, Lookup::NotFound));
+        let r = race(
+            delayed(100, Lookup::Failed("x".into())),
+            delayed(0, Lookup::NotFound),
+            Duration::from_millis(10),
+            Coverage::Apart,
+        );
+        assert!(matches!(r, Lookup::NotFound));
+        let r = race(
+            delayed(0, Lookup::NotFound),
+            delayed(0, found("secondary")),
+            Duration::from_secs(5),
+            Coverage::Apart,
+        );
+        assert_eq!(word_of(r), "secondary");
+    }
+
+    #[test]
+    fn no_senses_asked_for_is_one() {
+        let body = br#"{"en":[{"partOfSpeech":"Noun","definitions":[
+            {"definition":"First."},{"definition":"Second."}]}]}"#;
+        let def = parse_wiktionary(body, "x", 0, "en").unwrap();
+        assert_eq!(def.meanings[0].senses.len(), 1);
+        let body = br#"[{"word":"x","meanings":[{"partOfSpeech":"noun","definitions":[
+            {"definition":"First."},{"definition":"Second."}]}]}]"#;
+        let def = parse(body, 0, 0).unwrap();
+        assert_eq!(def.meanings[0].senses.len(), 1);
+    }
+
+    #[test]
+    fn strips_style_from_wiktionary_definitions() {
+        let body = br#"{"en":[{"partOfSpeech":"Noun","definitions":[
+            {"definition":"<style data-mw-deduplicate=\"TemplateStyles:r123\">.mw-parser-output .ib-brac{color:grey}</style><span class=\"ib-brac\">(</span>chiefly<span class=\"ib-brac\">)</span> a&nbsp;dwelling&ndash;place"}]}]}"#;
+        let def = parse_wiktionary(body, "house", 3, "en").unwrap();
+        assert_eq!(
+            def.meanings[0].senses[0].text,
+            "(chiefly) a dwelling\u{2013}place"
+        );
     }
 }

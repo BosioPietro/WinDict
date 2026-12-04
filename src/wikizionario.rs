@@ -106,14 +106,28 @@ fn parse_page(
         }
     };
 
+    let max_senses = max_senses.max(1);
     for line in wikitext.lines().map(str::trim) {
-        if line.starts_with("==") && line.ends_with("==") {
-            flush(&mut meanings, &current, &mut senses);
-            italian = line.contains("{{-it-}}");
-            current = Section::Other;
+        let heading = match heading(line) {
+            Some((2, title)) => {
+                flush(&mut meanings, &current, &mut senses);
+                italian = title.contains("{{-it-}}");
+                current = Section::Other;
+                continue;
+            }
+            // A deeper heading is a section of the language's, perhaps
+            // one for senses ("=== {{-sost-|it}} ===").
+            Some((_, title)) => Some(title),
+            None => None,
+        };
+        if !italian {
             continue;
         }
-        if !italian {
+        if let Some(title) = heading {
+            flush(&mut meanings, &current, &mut senses);
+            current = section(title).unwrap_or(Section::Other);
+            nested = false;
+            kept = false;
             continue;
         }
         if let Some(next) = section(line) {
@@ -132,10 +146,26 @@ fn parse_page(
                 if !marks.starts_with('#') {
                     continue;
                 }
-                let depth = marks.len() - usize::from(nested);
                 if marks == "#" && rest.trim_start().starts_with("{{Pn") {
                     nested = true;
-                } else if depth == 1 && (marks == "#" || nested) {
+                    kept = false;
+                    continue;
+                }
+                // A plain "# sense" is a sense at the top, whatever came
+                // before it.
+                if marks == "#" {
+                    nested = false;
+                }
+                // Under the line for the word, a sense is "#*" and its
+                // examples "#**" or "#*:" ("#:" too, beside the senses);
+                // else a sense is "#" and its examples "#*" or "#:".
+                let is_sense = marks == "#" || (nested && marks == "#*");
+                let is_example = if nested {
+                    (marks.len() == 3 && marks.starts_with("#*")) || marks == "#:"
+                } else {
+                    marks.len() == 2
+                };
+                if is_sense {
                     let text = plain(rest, title);
                     kept = !text.is_empty() && senses.len() < max_senses;
                     if kept {
@@ -144,7 +174,7 @@ fn parse_page(
                             example: None,
                         });
                     }
-                } else if depth == 2 && kept {
+                } else if is_example && kept {
                     let text = plain(rest, title);
                     if let Some(sense) = senses.last_mut() {
                         if sense.example.is_none() && !text.is_empty() {
@@ -256,27 +286,54 @@ fn link_at(inside: &str, depth: usize) -> String {
     }
 }
 
-/// Leaves out footnotes, `<ref>…</ref>` and `<ref … />`.
+/// A heading's level and title: `(2, "{{-it-}}")` for "== {{-it-}} ==".
+fn heading(line: &str) -> Option<(usize, &str)> {
+    let level = line.len() - line.trim_start_matches('=').len();
+    let closing = line.len() - line.trim_end_matches('=').len();
+    if level < 2 || closing < 2 || line.len() < level + closing {
+        return None;
+    }
+    Some((level.min(closing), line[level..line.len() - closing].trim()))
+}
+
+/// Leaves out footnotes, `<ref>…</ref>` and `<ref … />`, however the tags
+/// are cased or spaced. An unclosed one runs to the end.
 fn without_refs(text: &str) -> String {
+    // The same offsets as `text`: only ASCII letters change.
+    let lower = text.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find("<ref") {
-        out.push_str(&rest[..start]);
-        let tag = &rest[start..];
-        let Some(close) = tag.find('>') else {
+    let mut at = 0;
+    while let Some(start) = find_tag(&lower, at, "<ref") {
+        out.push_str(&text[at..start]);
+        let Some(close) = lower[start..].find('>').map(|i| start + i) else {
             return out;
         };
-        rest = if tag[..close].ends_with('/') {
-            &tag[close + 1..]
+        at = if lower[start..close].trim_end().ends_with('/') {
+            close + 1
         } else {
-            match tag.find("</ref>") {
-                Some(end) => &tag[end + "</ref>".len()..],
-                None => "",
+            match find_tag(&lower, close + 1, "</ref") {
+                Some(end) => lower[end..].find('>').map_or(text.len(), |i| end + i + 1),
+                None => text.len(),
             }
         };
     }
-    out.push_str(rest);
+    out.push_str(&text[at..]);
     out
+}
+
+/// Where the tag `open` ("<ref") starts at or after `from`: not one only
+/// named alike ("<references>").
+fn find_tag(lower: &str, from: usize, open: &str) -> Option<usize> {
+    let mut from = from;
+    while let Some(i) = lower[from..].find(open) {
+        let start = from + i;
+        let after = lower[start + open.len()..].chars().next();
+        if after.is_none_or(|c| c.is_whitespace() || matches!(c, '>' | '/')) {
+            return Some(start);
+        }
+        from = start + open.len();
+    }
+    None
 }
 
 /// `text` with each `open … close` span, the nested ones included, replaced
@@ -412,6 +469,88 @@ mod tests {
             plain("a [[File:x.jpg|thumb|[[b]] c]] d {{unclosed", "w"),
             "a d"
         );
+    }
+
+    #[test]
+    fn deeper_headings_stay_in_the_language() {
+        let page = "== {{-it-}} ==
+=== {{-sost-|it}} ===
+# [[edificio]]
+#: ''una casa''
+=== Etimologia ===
+# not a sense
+=== {{-pron-}} ===
+{{IPA|/ˈkasa/}}
+==== {{-sin-}} ====
+* [[dimora]]
+== {{-en-}} ==
+=== {{-sost-|en}} ===
+# box
+";
+        let def = parse_page("casa", page, 5, 5).unwrap();
+        assert_eq!(def.phonetic.as_deref(), Some("/ˈkasa/"));
+        assert_eq!(def.meanings.len(), 1);
+        let noun = &def.meanings[0];
+        assert_eq!(noun.senses.len(), 1);
+        assert_eq!(noun.senses[0].text, "Edificio.");
+        assert_eq!(noun.senses[0].example.as_deref(), Some("una casa"));
+        assert_eq!(noun.synonyms, ["dimora"]);
+        assert_eq!(heading("== {{-it-}} =="), Some((2, "{{-it-}}")));
+        assert_eq!(heading("===x==="), Some((3, "x")));
+        assert_eq!(heading("== x ==="), Some((2, "x")));
+        assert_eq!(heading("= x ="), None);
+        assert_eq!(heading("=="), None);
+        assert_eq!(heading("# a == b"), None);
+    }
+
+    #[test]
+    fn reads_senses_at_either_depth() {
+        // Under the line for the word, "#*" is a sense and "#**" or "#:"
+        // an example; a plain "#" after it is a sense at the top again.
+        let page = "== {{-it-}} ==
+{{-sost-|it}}
+# {{Pn}} ''f sing''
+#* primo
+#** ''esempio uno''
+#* secondo
+#: ''esempio due''
+# terzo
+#* ''esempio tre''
+#: ''not a second example''
+#** not anything
+# quarto
+";
+        let def = parse_page("casa", page, 5, 5).unwrap();
+        let senses = &def.meanings[0].senses;
+        let texts: Vec<_> = senses.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(texts, ["Primo.", "Secondo.", "Terzo.", "Quarto."]);
+        let examples: Vec<_> = senses.iter().map(|s| s.example.as_deref()).collect();
+        assert_eq!(
+            examples,
+            [
+                Some("esempio uno"),
+                Some("esempio due"),
+                Some("esempio tre"),
+                None
+            ]
+        );
+        // No senses at all asked for is still one.
+        let one = parse_page("casa", page, 0, 5).unwrap();
+        assert_eq!(one.meanings[0].senses.len(), 1);
+    }
+
+    #[test]
+    fn leaves_out_refs_however_written() {
+        assert_eq!(without_refs("a<REF>b</REF> c"), "a c");
+        assert_eq!(without_refs("a<ref name=x>b</ref > c"), "a c");
+        assert_eq!(without_refs("a<Ref name=\"x\" / > c"), "a c");
+        assert_eq!(without_refs("a<ref>b</ref c"), "a");
+        assert_eq!(without_refs("a<ref>unclosed"), "a");
+        assert_eq!(without_refs("a<ref"), "a");
+        assert_eq!(without_refs("é<ref>è</ref>à"), "éà");
+        // Not a footnote, only named alike.
+        assert_eq!(without_refs("a<references/> b"), "a<references/> b");
+        assert_eq!(plain("a<references/> b", "w"), "a b");
     }
 
     #[test]
