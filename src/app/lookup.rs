@@ -12,6 +12,8 @@ impl App {
             examples: self.config.show_examples,
         };
         let word = query.word.clone();
+        // What the card said of the word before is done with.
+        self.speaker.stop();
         self.card.current = Some(query.clone());
         self.card.local = offline::lookup(&word, detail).and_then(|def| query.within(def));
         let online_key = Query {
@@ -415,12 +417,16 @@ impl App {
             }),
             _ => None,
         };
-        self.card.speakable = match &body {
-            Body::Definition(def) => self.voice_for(&def.language).map(|v| (def.word.clone(), v)),
+        let speakable = match &body {
+            // In the first of its languages there's a voice for.
+            Body::Definition(def) => def
+                .sections()
+                .find_map(|s| self.voice_for(&s.language).map(|v| (s.word.clone(), v))),
             // A passage's title is its language's name, which the button
             // would seem to say.
             _ => None,
         };
+        self.set_speakable(speakable);
         self.card.translating = None;
         match place {
             // Pinned since it was asked for, the card stays where it is.
@@ -547,12 +553,26 @@ impl App {
     }
 
     /// The id of a voice saying words in `language`, if one is installed.
-    fn voice_for(&mut self, language: &str) -> Option<HSTRING> {
+    pub(super) fn voice_for(&mut self, language: &str) -> Option<HSTRING> {
+        // A voice was found gone: those installed are listed again.
+        if self.speaker.voices_changed() {
+            self.voices = None;
+        }
         let voices = self.voices.get_or_insert_with(Voices::load);
         voices.for_language(language).cloned()
     }
 
-    /// Says the word the card shows out loud, in its own language.
+    /// What the card can say out loud is now `speakable`: what was being
+    /// said of something else stops.
+    pub(super) fn set_speakable(&mut self, speakable: Option<(String, HSTRING)>) {
+        if self.card.speakable != speakable {
+            self.speaker.stop();
+        }
+        self.card.speakable = speakable;
+    }
+
+    /// Says the word the card shows out loud, in its own language, or
+    /// stops, if it's being said already.
     pub(super) fn speak(&mut self) {
         let visible = self.visible_popup().is_some();
         if let Some((word, voice)) = self.card.speakable.as_ref().filter(|_| visible) {

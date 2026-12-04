@@ -1154,6 +1154,8 @@ impl App {
         self.card.history.clear();
         self.card.searched = None;
         self.card.translating = None;
+        // What the card was saying goes with it.
+        self.speaker.stop();
         // Back included: a word looked up from a passage, or an article
         // opened from a definition, still has somewhere to go back to, but
         // the keys belong to the app underneath once the card is gone.

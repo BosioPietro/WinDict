@@ -72,7 +72,8 @@ impl App {
                 false,
             );
         }
-        (self.card.current, self.card.speakable) = (current, None);
+        self.card.current = current;
+        self.set_speakable(None);
         self.card.translatable = Some(Translatable { word: text, senses });
         self.translate();
     }
@@ -120,7 +121,8 @@ impl App {
         way: (LangCode, LangCode),
         typed: Option<Search>,
     ) {
-        (self.card.current, self.card.speakable) = (None, None);
+        self.card.current = None;
+        self.set_speakable(None);
         let about = Translatable {
             word: text,
             senses: Vec::new(),
@@ -238,6 +240,20 @@ impl App {
     /// it was.
     pub(super) fn show_translation(&mut self, transition: Transition, focus: Option<Target>) {
         let behind = self.card.current.is_some() || self.card.passage.is_some();
+        // The translation is said in the language it's in.
+        let done = self
+            .card
+            .translating
+            .as_ref()
+            .and_then(|t| match &t.result {
+                Some(Ok(translation)) if !t.asking => {
+                    Some((translation.text.clone(), t.pair.to.clone()))
+                }
+                _ => None,
+            });
+        let speakable = done.and_then(|(text, to)| self.voice_for(&to).map(|v| (text, v)));
+        self.set_speakable(speakable);
+        let speak = self.card.speakable.is_some();
         let Some(t) = self.card.translating.as_mut() else {
             return;
         };
@@ -276,7 +292,7 @@ impl App {
         let _ = popup.set_buttons(&[
             (CardButton::Translate, false),
             (CardButton::Wikipedia, false),
-            (CardButton::Speak, false),
+            (CardButton::Speak, speak),
         ]);
         let body = Body::Translation(card);
         let title = translate::heading(&t.about.word);
