@@ -254,6 +254,15 @@ impl App {
         let speakable = done.and_then(|(text, to)| self.voice_for(&to).map(|v| (text, v)));
         self.set_speakable(speakable);
         let speak = self.card.speakable.is_some();
+        // The list of languages is shut: the keyboard it took goes back.
+        if self
+            .card
+            .translating
+            .as_ref()
+            .is_some_and(|t| t.pair.picking.is_none())
+        {
+            self.give_back_keyboard();
+        }
         let Some(t) = self.card.translating.as_mut() else {
             return;
         };
@@ -482,7 +491,11 @@ impl App {
             // Open the list, or close it again.
             Target::Language(side) => {
                 if t.pair.toggle(side) {
+                    // Typed into while it's open, the list needs the
+                    // keyboard; a card that had none hands it back after.
+                    let had = self.card.return_focus.is_some();
                     self.take_keyboard();
+                    self.card.picker_took_focus = !had && self.card.return_focus.is_some();
                 } else {
                     focus = Some(Target::Language(side));
                 }

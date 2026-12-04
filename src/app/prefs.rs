@@ -200,6 +200,8 @@ impl App {
                 if let Some(settings) = self.settings.as_mut() {
                     let _ = settings.relanguage();
                 }
+                self.relanguage_cards();
+                self.sync_tip();
             }
             Change::Language(language, on) => return self.tick_language(language, on),
             Change::MaxDefinitions(n) => self.config.max_definitions = n,
@@ -212,7 +214,7 @@ impl App {
                 self.each_card(|app| {
                     let translate = app.can_translate();
                     if let Some(popup) = app.card.popup.as_mut() {
-                        let _ = popup.set_button(CardButton::Translate, translate);
+                        let _ = popup.toggle_button(CardButton::Translate, translate);
                     }
                     app.sync_link_keys();
                 });
@@ -458,5 +460,14 @@ impl App {
         // The menu takes the colors when it next opens.
         self.dismiss_menu();
         self.sync_badge();
+    }
+
+    /// The interface's language changed: every card's tooltips say so.
+    pub(super) fn relanguage_cards(&mut self) {
+        self.each_card(|app| {
+            if let Some(popup) = app.card.popup.as_mut() {
+                popup.relanguage();
+            }
+        });
     }
 }

@@ -145,6 +145,8 @@ struct Shown {
     /// How far the word is indented for the back button, in DIPs.
     indent: f32,
     loading: bool,
+    /// Whether the heading's drawn muted, as a lookup's status is.
+    muted: bool,
 }
 
 pub struct Popup {
@@ -189,6 +191,8 @@ pub struct Popup {
     /// Card height and header area height, physical pixels.
     card_h: f32,
     header_h: f32,
+    /// What the body's viewport was last sized to, physical pixels.
+    host_size: Vector2,
     /// How far the word is indented for the back button, in DIPs.
     header_indent: f32,
     /// Keeps the clickable area at its largest while the card's height
@@ -449,6 +453,7 @@ impl Popup {
             window: RECT::default(),
             card_h: 0.0,
             header_h: 0.0,
+            host_size: v2(0.0, 0.0),
             header_indent: 0.0,
             region_hold: false,
             region: Default::default(),
@@ -536,17 +541,11 @@ impl Popup {
         // The languages under the field stay, and glide up under the heading.
         self.body_glides = rise_from.is_some() && self.search.room() > 0.0;
         let content_w = CARD_W - 2.0 * PAD_X;
-        let indent = if self.back.shown() { BACK_INDENT } else { 0.0 };
         // The pin button's there whenever the search box isn't.
         self.pin.set_shown(&self.anim, true, self.scale)?;
         self.scan.set_shown(&self.anim, false, self.scale)?;
-        let [_, _, left] = buttons_x(self.wikipedia.shown(), self.translate.shown());
-        let room = CARD_W - PAD_X - left + 6.0;
-        let button = self.speak.shown().then_some(BACK_SIZE);
         let muted = matches!(body, Body::Loading { status: true });
-        let heading =
-            self.renderer
-                .layout_header(word, phonetic, content_w - room, indent, button, muted)?;
+        let (heading, indent) = self.lay_out_header(word, phonetic, muted)?;
         self.reader.show(word, screenreader::spoken(&body));
         let shown = Shown {
             word: word.to_owned(),
@@ -555,10 +554,51 @@ impl Popup {
             body: self.renderer.layout_body(&body, content_w, PAD_BOTTOM)?,
             indent,
             loading: matches!(body, Body::Loading { .. }),
+            muted,
         };
         self.draw_content(&shown, transition, rise_from)?;
         self.shown = Some(shown);
         Ok(())
+    }
+
+    /// The heading for `word` and its `phonetic`, `muted` or not, laid out
+    /// around the buttons now shown, and how far it's indented for the
+    /// back button, in DIPs.
+    fn lay_out_header(
+        &self,
+        word: &str,
+        phonetic: Option<&str>,
+        muted: bool,
+    ) -> Result<(render::Heading, f32)> {
+        let content_w = CARD_W - 2.0 * PAD_X;
+        let indent = if self.back.shown() { BACK_INDENT } else { 0.0 };
+        let [_, _, left] = buttons_x(self.wikipedia.shown(), self.translate.shown());
+        let room = CARD_W - PAD_X - left + 6.0;
+        let button = self.speak.shown().then_some(BACK_SIZE);
+        let heading =
+            self.renderer
+                .layout_header(word, phonetic, content_w - room, indent, button, muted)?;
+        Ok((heading, indent))
+    }
+
+    /// Lays the heading out again around the buttons as they're now shown,
+    /// and moves them, and the word, over to where they go: for when one's
+    /// shown or hidden with no new content to make room for it.
+    fn reflow(&mut self) -> Result<()> {
+        if !self.visible || self.search.active {
+            return Ok(());
+        }
+        let Some(mut shown) = self.shown.take() else {
+            return Ok(());
+        };
+        let laid_out = self.lay_out_header(&shown.word, shown.phonetic.as_deref(), shown.muted);
+        let drawn = laid_out.and_then(|(heading, indent)| {
+            (shown.heading, shown.indent) = (heading, indent);
+            self.draw_content(&shown, Transition::Refine, None)
+        });
+        // Kept even so, for the card to be drawn again once it can be.
+        self.shown = Some(shown);
+        drawn
     }
 
     /// Draws `shown` on the card, bringing it in as `transition` says, the
@@ -593,7 +633,7 @@ impl Popup {
         // Only as far as it's drawn can it scroll.
         let body_h = (body_layout.height * s).min(self.renderer.max_px());
         let max_h = MAX_CARD_H * s;
-        let card_h = (header_h + body_h.min(max_h - header_h)).ceil();
+        let card_h = card_height(header_h, body_h, max_h);
         let transition = if self.card_h > 0.0 {
             transition
         } else {
@@ -755,6 +795,16 @@ impl Popup {
         Ok(())
     }
 
+    /// Shows or hides `button` at once: the word, and the buttons beside
+    /// it, make room for it now, on what the card shows.
+    pub fn toggle_button(&mut self, button: CardButton, shown: bool) -> Result<()> {
+        if self.button(button).shown() == shown {
+            return Ok(());
+        }
+        self.set_button(button, shown)?;
+        self.reflow()
+    }
+
     /// Shows or hides `button`. The word, and the buttons beside it, make
     /// room for it with the next [`Popup::set_content`].
     pub fn set_button(&mut self, button: CardButton, shown: bool) -> Result<()> {
@@ -771,6 +821,28 @@ impl Popup {
             self.set_button(button, shown)?;
         }
         Ok(())
+    }
+
+    /// Has every tooltip say what it's for in the interface's language, as
+    /// it now is.
+    pub fn relanguage(&mut self) {
+        let pin_tip = if self.pinned {
+            tr().unpin_tip
+        } else {
+            tr().pin_tip
+        };
+        let tips = [
+            (CardButton::Speak, tr().speak_tip),
+            (CardButton::Back, tr().back_tip),
+            (CardButton::Translate, tr().translate_tip),
+            (CardButton::Wikipedia, tr().wikipedia_tip),
+            (CardButton::Pin, pin_tip),
+            (CardButton::Scan, tr().scan_tip),
+        ];
+        for (button, tip) in tips {
+            self.button(button).set_tip(self.hwnd, tip);
+        }
+        self.content.relanguage(self.hwnd);
     }
 
     /// Pins the card open, as a window of its own titled with its word, or
@@ -1187,6 +1259,11 @@ impl Popup {
         let host_size = v2(w, (card_h - self.header_h).max(0.0));
         if animate && (old_h - card_h).abs() <= 0.5 {
             // The same height: any resize under way is already headed there.
+            // The header may have grown over the body all the same, which
+            // leaves it less room.
+            if host_size != self.host_size {
+                self.content.size_host(&self.anim, host_size, true)?;
+            }
         } else if animate {
             self.set_region(old_h, card_h);
             self.frame.resize(&self.anim, w, card_h, offset, s, true)?;
@@ -1196,6 +1273,7 @@ impl Popup {
             self.content.size_host(&self.anim, host_size, false)?;
             self.set_region(card_h, card_h);
         }
+        self.host_size = host_size;
         Ok(())
     }
 
@@ -1238,6 +1316,13 @@ impl Popup {
         };
         win::set_region(self.hwnd, region, self.visible);
     }
+}
+
+/// How tall a card is, in pixels, with a header `header_h` and a body
+/// `body_h` tall, no taller than `max_h` but for a header taller still,
+/// which shows whole over no body at all.
+fn card_height(header_h: f32, body_h: f32, max_h: f32) -> f32 {
+    (header_h + body_h.min((max_h - header_h).max(0.0))).ceil()
 }
 
 fn contains(r: RECT, x: i32, y: i32) -> bool {
@@ -1310,4 +1395,32 @@ pub(crate) fn still(
     out.push((heading.word, PAD_X, PAD_TOP));
     out.push((body, PAD_X, header_h));
     Ok((out, height))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_card_is_no_taller_than_the_tallest_but_for_its_header() {
+        let max_h = MAX_CARD_H;
+        // A short body shows whole; a long one scrolls in what's left.
+        assert_eq!(card_height(60.0, 100.0, max_h), 160.0);
+        assert_eq!(card_height(60.0, 1000.0, max_h), max_h);
+        assert_eq!(card_height(60.5, 10.2, max_h), 71.0);
+        // A header taller than the tallest card, wrapped or zoomed: it shows
+        // whole over no body, rather than over one of negative height.
+        assert_eq!(card_height(max_h + 40.0, 300.0, max_h), max_h + 40.0);
+    }
+
+    #[test]
+    fn the_buttons_make_room_for_each_other() {
+        assert_eq!(buttons_x(false, false)[2], PIN_X);
+        let [wikipedia, translate, left] = buttons_x(true, true);
+        assert_eq!(wikipedia, PIN_X - BUTTON_STEP);
+        assert_eq!(translate, wikipedia - BUTTON_STEP);
+        assert_eq!(left, translate);
+        // Without Wikipedia's, translate's takes its place.
+        assert_eq!(buttons_x(false, true)[1], wikipedia);
+    }
 }

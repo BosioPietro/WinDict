@@ -113,6 +113,7 @@ impl App {
         let mut card = std::mem::take(&mut self.card);
         card.pinned = true;
         card.return_focus = None;
+        card.picker_took_focus = false;
         // A selection still being read is for the next card, as lookups
         // from now on are: it keeps the request, and this card a new one.
         if std::mem::take(&mut card.capturing) {
@@ -125,7 +126,7 @@ impl App {
         if let Some(popup) = card.popup.as_mut() {
             let _ = popup.set_pinned(true);
             if !behind {
-                let _ = popup.set_button(CardButton::Back, false);
+                let _ = popup.toggle_button(CardButton::Back, false);
             }
         }
         self.pinned.push(card);

@@ -469,6 +469,9 @@ pub(super) struct Card {
     pub(super) searched: Option<Search>,
     /// The window the search box took the keyboard from.
     pub(super) return_focus: Option<HWND>,
+    /// Whether that window's the one the list of languages took the
+    /// keyboard from, which it goes back to as soon as the list shuts.
+    pub(super) picker_took_focus: bool,
     /// The selection the card translates, which Ctrl+Enter replaces with
     /// the translation.
     pub(super) selected: Option<Selected>,

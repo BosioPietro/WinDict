@@ -374,6 +374,12 @@ impl Content {
         self.swap.sync(anim, owner, link, rect, over, s)
     }
 
+    /// Has the swap button's tooltip say what it does in the interface's
+    /// language, as it now is.
+    pub(super) fn relanguage(&self, owner: HWND) {
+        self.swap.relanguage(owner);
+    }
+
     /// Takes the swap button's highlight away at once, for a new card.
     pub(super) fn reset_swap(&mut self) -> Result<()> {
         self.swap.reset()
@@ -605,6 +611,13 @@ impl SwapHighlight {
             }
         }
         Ok(())
+    }
+
+    /// Says what the tooltip says in the interface's language, as it now is.
+    fn relanguage(&self, owner: HWND) {
+        if let Some(tip) = self.tip {
+            win::set_tooltip_text(tip, owner, SWAP_TOOL, tr().swap_tip);
+        }
     }
 
     fn reset(&mut self) -> Result<()> {

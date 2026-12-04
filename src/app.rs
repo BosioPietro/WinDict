@@ -797,10 +797,13 @@ impl App {
     }
 
     /// Registers the shortcuts, saying in a notification if one can't be.
-    fn register_hotkeys(&mut self) {
+    /// Returns whether every one was.
+    fn register_hotkeys(&mut self) -> bool {
+        let mut all = true;
         for shortcut in SHORTCUTS {
-            self.register_hotkey(shortcut);
+            all &= self.register_hotkey(shortcut);
         }
+        all
     }
 
     /// Takes back the shortcuts recording had put aside. Each was bound, or
@@ -813,8 +816,10 @@ impl App {
     }
 
     /// Registers `shortcut`, saying in a notification if it can't be.
-    fn register_hotkey(&mut self, shortcut: Shortcut) {
-        match self.bind_hotkey(shortcut) {
+    /// Returns whether it was.
+    fn register_hotkey(&mut self, shortcut: Shortcut) -> bool {
+        let bound = self.bind_hotkey(shortcut);
+        match &bound {
             Ok(()) => {}
             Err(Unbound::Taken | Unbound::Clash) => self.tray.notify(
                 tr().shortcut_unavailable,
@@ -823,8 +828,9 @@ impl App {
                     &[("hotkey", &self.config.hotkey(shortcut))],
                 ),
             ),
-            Err(Unbound::Invalid(e)) => self.tray.notify(tr().shortcut_invalid, &e),
+            Err(Unbound::Invalid(e)) => self.tray.notify(tr().shortcut_invalid, e),
         }
+        bound.is_ok()
     }
 
     fn bind_hotkey(&mut self, shortcut: Shortcut) -> Result<(), Unbound> {
@@ -1159,6 +1165,33 @@ impl App {
         }
     }
 
+    /// Hands the keyboard the list of languages took back to the app it
+    /// took it from, now it's shut, on a card that closes on its own: one
+    /// pinned, or a search box, keeps it until it closes.
+    fn give_back_keyboard(&mut self) {
+        if !std::mem::take(&mut self.card.picker_took_focus)
+            || self.card.pinned
+            || self.card.search.is_some()
+        {
+            return;
+        }
+        self.return_focus();
+    }
+
+    /// Hands the keyboard back to the app the card took it from, unless
+    /// the user has moved on to another one already.
+    fn return_focus(&mut self) {
+        self.card.picker_took_focus = false;
+        if let Some(previous) = self.card.return_focus.take() {
+            let focused = self.card.hwnd() == Some(unsafe { GetForegroundWindow() });
+            if focused {
+                unsafe {
+                    let _ = SetForegroundWindow(previous);
+                }
+            }
+        }
+    }
+
     fn dismiss(&mut self) {
         // A pinned card closes only when told to.
         if self.card.pinned {
@@ -1177,16 +1210,8 @@ impl App {
         self.remove_dismiss_hooks();
         self.dismiss_menu();
         self.card.search = None;
-        // Hand the keyboard back to the app the search box took it from,
-        // unless the user has moved on to another one already.
-        if let Some(previous) = self.card.return_focus.take() {
-            let focused = self.card.hwnd() == Some(unsafe { GetForegroundWindow() });
-            if focused {
-                unsafe {
-                    let _ = SetForegroundWindow(previous);
-                }
-            }
-        }
+        // Hand the keyboard back to the app the search box took it from.
+        self.return_focus();
         let Some(popup) = self.card.popup.as_mut() else {
             return;
         };
@@ -1337,13 +1362,20 @@ impl App {
                 i18n::set(self.config.ui_language);
                 let _ = jumplist::set();
                 ui::set_motion(self.config.animated());
-                self.register_hotkeys();
+                // Each shortcut that can't be had says so, and that's not
+                // to be covered over by saying all went well.
+                let hotkeys_ok = self.register_hotkeys();
                 self.schedule_update_check(updating::FIRST_CHECK_MS);
                 self.refresh_settings();
                 self.refresh_intro();
+                // The theme may have changed, and the language the cards'
+                // tooltips and the tray's are in.
+                self.on_colors_changed();
+                self.relanguage_cards();
+                self.sync_tip();
                 if let Some(e) = self.load_dictionaries() {
                     self.tray.notify(tr().dictionary_not_loaded, &e);
-                } else if self.hotkey_ok {
+                } else if hotkeys_ok {
                     self.tray.notify(
                         tr().settings_reloaded,
                         &fill(

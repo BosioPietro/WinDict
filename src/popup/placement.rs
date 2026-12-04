@@ -42,8 +42,10 @@ fn window_for(card_x: i32, from: i32, grow_up: bool, s: f32, work: RECT) -> RECT
         (work.right - edge - card_w).max(work.left + edge),
     );
     let window_h = max_h + 2 * m;
+    // On a screen too short for the tallest card, the edge it grows from
+    // stays on it, and only a card that tall goes off the far edge.
     let window_y = if grow_up {
-        let card_bottom = from.min(work.bottom - edge).max(work.top + edge + max_h);
+        let card_bottom = from.max(work.top + edge + max_h).min(work.bottom - edge);
         card_bottom + m - window_h
     } else {
         let card_top = from.min(work.bottom - edge - max_h).max(work.top + edge);
@@ -78,23 +80,7 @@ pub fn anchor_beside(window: RECT, zoom: f32) -> RECT {
         y: window.top,
     };
     let (work, scale) = monitor_at(near);
-    let s = zoomed(work, scale, zoom);
-    let px = |dip: f32| (dip * s).round() as i32;
-    let (card_w, gap) = (px(CARD_W), px(BESIDE_GAP));
-    let card_x = if window.right + gap + card_w <= work.right - px(SCREEN_GAP) {
-        window.right + gap
-    } else {
-        window.left - gap - card_w
-    };
-    // `placement` puts the card's top that far under the anchor, and its
-    // left that far left of it.
-    let bottom = window.top - px(ANCHOR_GAP);
-    RECT {
-        left: card_x + px(PAD_X),
-        top: bottom - px(BESIDE_LINE),
-        right: card_x + px(PAD_X) + 1,
-        bottom,
-    }
+    beside_in(window, work, zoomed(work, scale, zoom))
 }
 
 /// An anchor that opens a search box where the card at `card` (screen
@@ -105,16 +91,74 @@ pub fn anchor_where(card: RECT, zoom: f32) -> RECT {
         y: card.top,
     };
     let (work, scale) = monitor_at(near);
-    let s = zoomed(work, scale, zoom);
+    where_in(card, work, zoomed(work, scale, zoom))
+}
+
+/// [`anchor_beside`], on the monitor whose `work` area `window` is on, for
+/// a card at `s` pixels per DIP.
+fn beside_in(window: RECT, work: RECT, s: f32) -> RECT {
+    let px = |dip: f32| (dip * s).round() as i32;
+    let (card_w, gap, edge) = (px(CARD_W), px(BESIDE_GAP), px(SCREEN_GAP));
+    let (right, left) = (window.right + gap, window.left - gap - card_w);
+    let room_right = work.right - edge - right;
+    let room_left = left - (work.left + edge);
+    // On the right if it fits there, or on the left; with room on neither
+    // side, on the roomier one, as far over as the screen lets it.
+    let card_x = if room_right >= card_w || (room_left < 0 && room_right >= room_left) {
+        right
+    } else {
+        left
+    };
+    let card_x = card_x.clamp(
+        work.left + edge,
+        (work.right - edge - card_w).max(work.left + edge),
+    );
+    // `placement` puts the card's top that far under the anchor, and its
+    // left that far left of it.
+    let bottom = window.top - px(ANCHOR_GAP);
+    on_monitor(
+        RECT {
+            left: card_x + px(PAD_X),
+            top: bottom - px(BESIDE_LINE),
+            right: card_x + px(PAD_X) + 1,
+            bottom,
+        },
+        work,
+    )
+}
+
+/// [`anchor_where`], on the monitor whose `work` area `card` is on, for a
+/// card at `s` pixels per DIP.
+fn where_in(card: RECT, work: RECT, s: f32) -> RECT {
     let px = |dip: f32| (dip * s).round() as i32;
     // `placement` puts a search box's top that far under the anchor, and
     // its left that far left of it.
     let bottom = card.top - px(ANCHOR_GAP);
+    on_monitor(
+        RECT {
+            left: card.left + px(PAD_X),
+            top: bottom - px(BESIDE_LINE),
+            right: card.left + px(PAD_X) + 1,
+            bottom,
+        },
+        work,
+    )
+}
+
+/// `anchor`, moved as little as it takes for its middle, which picks the
+/// monitor the card opens on, to be in the `work` area: so that a card at
+/// the top of a monitor, or beside a window at its edge, doesn't open on
+/// the next one over.
+fn on_monitor(anchor: RECT, work: RECT) -> RECT {
+    let middle = win::centre(anchor);
+    let clamp = |v: i32, lo: i32, hi: i32| v.clamp(lo, hi.max(lo));
+    let dx = clamp(middle.x, work.left, work.right - 1) - middle.x;
+    let dy = clamp(middle.y, work.top, work.bottom - 1) - middle.y;
     RECT {
-        left: card.left + px(PAD_X),
-        top: bottom - px(BESIDE_LINE),
-        right: card.left + px(PAD_X) + 1,
-        bottom,
+        left: anchor.left + dx,
+        top: anchor.top + dy,
+        right: anchor.right + dx,
+        bottom: anchor.bottom + dy,
     }
 }
 
@@ -284,6 +328,123 @@ mod tests {
             window.bottom - MARGIN as i32,
             SCREEN.bottom - SCREEN_GAP as i32
         );
+    }
+
+    /// A monitor under `SCREEN`, and one to its right, as some set up.
+    const LOWER: RECT = RECT {
+        left: 0,
+        top: 1080,
+        right: 1920,
+        bottom: 2120,
+    };
+    const NARROW: RECT = RECT {
+        left: 1920,
+        top: 0,
+        right: 2400,
+        bottom: 1040,
+    };
+
+    fn inside(p: POINT, r: RECT) -> bool {
+        contains(r, p.x, p.y)
+    }
+
+    #[test]
+    fn a_search_box_where_a_card_was_stays_on_its_monitor() {
+        for scale in [1.0, 1.5, 2.0] {
+            // A card right at the top of the lower monitor.
+            let card = RECT {
+                left: 400,
+                top: LOWER.top + 2,
+                right: 760,
+                bottom: LOWER.top + 300,
+            };
+            let anchor = where_in(card, LOWER, scale);
+            assert!(inside(win::centre(anchor), LOWER), "@{scale}");
+            let (window, grow_up) = placement(anchor, LOWER, scale, true);
+            assert!(!grow_up);
+            let m = (MARGIN * scale).round() as i32;
+            assert!(window.top + m >= LOWER.top, "@{scale}");
+            // Away from the edge, it opens just where the card was.
+            let card = RECT {
+                top: LOWER.top + 100,
+                bottom: LOWER.top + 400,
+                ..card
+            };
+            let (window, _) = placement(where_in(card, LOWER, scale), LOWER, scale, true);
+            assert_eq!(window.top + m, card.top, "@{scale}");
+            assert_eq!(window.left + m, card.left, "@{scale}");
+        }
+    }
+
+    #[test]
+    fn a_card_beside_a_window_stays_on_its_monitor() {
+        let s = 1.0;
+        let card_w = CARD_W as i32;
+        let gap = BESIDE_GAP as i32;
+        // Room on the right: it goes there.
+        let window = RECT {
+            left: 100,
+            top: 200,
+            right: 500,
+            bottom: 600,
+        };
+        let anchor = beside_in(window, SCREEN, s);
+        assert_eq!(anchor.left - PAD_X as i32, window.right + gap);
+        // No room on the right: on the left.
+        let window = RECT {
+            left: 1400,
+            right: 1800,
+            ..window
+        };
+        let anchor = beside_in(window, SCREEN, s);
+        assert_eq!(anchor.left - PAD_X as i32, window.left - gap - card_w);
+        // A narrow monitor with room on neither side: still on it, rather
+        // than on the one to its left.
+        let window = RECT {
+            left: 1950,
+            top: 300,
+            right: 2350,
+            bottom: 700,
+        };
+        let anchor = beside_in(window, NARROW, s);
+        assert!(inside(win::centre(anchor), NARROW));
+        let (placed, _) = placement(anchor, NARROW, s, false);
+        let m = MARGIN as i32;
+        assert!(placed.left + m >= NARROW.left);
+        // A window at the top of the lower monitor.
+        let window = RECT {
+            left: 100,
+            top: LOWER.top,
+            right: 500,
+            bottom: LOWER.top + 400,
+        };
+        let anchor = beside_in(window, LOWER, s);
+        assert!(inside(win::centre(anchor), LOWER));
+    }
+
+    #[test]
+    fn a_short_screen_keeps_the_edge_a_card_grows_from() {
+        // Shorter than the tallest card: its bottom stays above the taskbar.
+        let short = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 400,
+        };
+        let edge = SCREEN_GAP as i32;
+        let m = MARGIN as i32;
+        let (window, grow_up) = placement(word_at(500, 390), short, 1.0, false);
+        assert!(grow_up);
+        // As low as the screen lets it be, for the tallest card's room.
+        assert_eq!(window.bottom - m, short.bottom - edge);
+        // From under the work area too.
+        let (window, grow_up) = placement(word_at(500, 420), short, 1.0, false);
+        assert!(grow_up);
+        assert_eq!(window.bottom - m, short.bottom - edge);
+        // Growing down, its top stays on screen.
+        let (window, grow_up) = placement(word_at(500, 100), short, 1.0, true);
+        assert!(!grow_up);
+        assert!(window.top + m >= short.top + edge);
     }
 
     #[test]
