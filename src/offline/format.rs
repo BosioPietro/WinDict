@@ -18,6 +18,10 @@ const HEADER_V5: usize = 32;
 /// file from taking all the memory.
 const MAX_BLOCK: usize = 1 << 20;
 
+/// The longest a block's first key may be, in bytes: a broken file's key
+/// with no end mustn't have every step of a search read the rest of it.
+const MAX_KEY: usize = 1024;
+
 /// A table of blocks: where each one's row is in the header, and how many
 /// there are. Entry and reverse rows are 12 bytes (the block's first key,
 /// its data and its length), synset rows 8 (no key).
@@ -136,6 +140,7 @@ impl<'a> Dict<'a> {
     fn first_key(&self, table: Table, block: usize) -> &[u8] {
         let start = self.u32(table.start + table.row * block);
         let rest = self.data.get(start..).unwrap_or_default();
+        let rest = &rest[..rest.len().min(MAX_KEY)];
         &rest[..rest.iter().position(|&b| b == 0).unwrap_or(rest.len())]
     }
 
@@ -495,6 +500,24 @@ pub(super) mod tests {
         assert!(dict.translates() && dict.reverse.blocks == 1);
         assert!(!Dict::open(&header(4, 0, 0)).unwrap().translates());
         assert!(Dict::open(&header(6, 0, 0)).is_none());
+    }
+
+    #[test]
+    fn reads_no_further_than_a_key_can_be() {
+        let mut data = file(
+            "language=xx",
+            &[("casa", "Pn0")],
+            &["casa\n\nedificio"],
+            &[],
+        );
+        // The first key is moved to a long tail with no end.
+        let end = (data.len() as u32).to_le_bytes();
+        data[HEADER_V5..HEADER_V5 + 4].copy_from_slice(&end);
+        data.extend(std::iter::repeat_n(b'z', 1 << 20));
+        let dict = Dict::open(&data).unwrap();
+        assert_eq!(dict.first_key(dict.entries, 0).len(), MAX_KEY);
+        assert_eq!(dict.block_of(dict.entries, "zzz"), None);
+        assert_eq!(dict.block_of(dict.entries, "{"), Some(0));
     }
 
     #[test]

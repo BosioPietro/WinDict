@@ -99,10 +99,20 @@ impl Words {
                     continue;
                 }
                 let display = entry.display.filter(|d| d != key).unwrap_or_default();
+                // A broken file's word too long to be kept is left out.
+                let (Ok(key_len), Ok(display_len)) =
+                    (u16::try_from(key.len()), u16::try_from(display.len()))
+                else {
+                    continue;
+                };
+                // Nor are any once there's more text than `start` can count.
+                if u32::try_from(out.len() + key.len() + display.len()).is_err() {
+                    return;
+                }
                 list.push(Word {
                     start: out.len() as u32,
-                    key_len: key.len() as u16,
-                    display_len: display.len() as u16,
+                    key_len,
+                    display_len,
                     senses: senses.min(u16::MAX as usize) as u16,
                     dictionary,
                 });
@@ -421,6 +431,29 @@ mod tests {
                 ("geese".into(), Some("goose".into()), "xx".into())
             ]
         );
+    }
+
+    #[test]
+    fn leaves_out_words_too_long_to_keep() {
+        // Its length past u16::MAX lands mid-way through an "é".
+        let long = format!("{}a", "é".repeat(35_000));
+        let data = crate::offline::format::tests::file(
+            "language=xx\nname=Long",
+            &[("casa", "Pn0"), (&long, "Pn0")],
+            &["casa\n\nedificio"],
+            &[],
+        );
+        let dictionary = Dictionary::new(Data::Embedded(Box::leak(data.into_boxed_slice())));
+        let words = Words::of(vec![Arc::new(dictionary)]);
+        assert_eq!(
+            words
+                .suggest("casa", 5)
+                .into_iter()
+                .map(|s| s.word)
+                .collect::<Vec<_>>(),
+            ["casa"]
+        );
+        assert!(words.suggest("é", 5).is_empty());
     }
 
     #[test]

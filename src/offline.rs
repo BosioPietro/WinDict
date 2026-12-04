@@ -118,7 +118,7 @@ fn translate_with(
         text,
         context: None,
         groups,
-        source: dictionary.info.name,
+        source: dictionary.source(),
     })
 }
 
@@ -258,8 +258,8 @@ enum Data {
 #[derive(Default)]
 struct Info {
     language: LangCode,
-    /// Credited on the card, which keeps it for as long as the app runs.
-    name: &'static str,
+    /// Credited on the card.
+    name: String,
     /// Its page for a word, with "{}" for the word.
     link: Option<String>,
 }
@@ -288,8 +288,15 @@ impl Dictionary {
         &self.info.language
     }
 
+    /// Its name, as the card credits it: cards keep their sources for as
+    /// long as the app runs, so each name is kept once, however often a
+    /// dictionary with it is opened.
+    fn source(&self) -> &'static str {
+        intern(&self.info.name)
+    }
+
     pub fn lookup(&self, word: &str, detail: Detail) -> Option<Definition> {
-        let def = self.dict()?.lookup(word, detail, self.info.name)?;
+        let def = self.dict()?.lookup(word, detail, self.source())?;
         Some(detail.apply(Definition {
             language: self.info.language.clone(),
             ..def
@@ -317,16 +324,61 @@ impl Info {
         for line in text.lines() {
             match line.split_once('=') {
                 Some(("language", v)) => info.language = v.into(),
-                // Leaked, once per dictionary opened: the card's sources are
-                // `&'static str`, and a dictionary's name is a few bytes.
-                Some(("name", v)) => info.name = Box::leak(v.into()),
+                Some(("name", v)) if v.len() <= MAX_NAME => info.name = v.to_string(),
                 // Opened with the shell, so only a web page will do.
-                Some(("link", v)) if v.starts_with("https://") => info.link = Some(v.to_string()),
+                Some(("link", v)) if web_page(v) => info.link = Some(v.to_string()),
                 _ => {}
             }
         }
         info
     }
+}
+
+/// The longest name a dictionary may give itself, in bytes.
+const MAX_NAME: usize = 200;
+/// The longest link a dictionary may give itself, in bytes.
+const MAX_LINK: usize = 2048;
+
+/// `name`, kept for as long as the app runs: once, however often it's
+/// asked for.
+fn intern(name: &str) -> &'static str {
+    static NAMES: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&kept) = names.iter().find(|&&n| n == name) {
+        return kept;
+    }
+    let kept: &'static str = Box::leak(name.into());
+    names.push(kept);
+    kept
+}
+
+/// Whether `link` is a web page the shell may be given: https, with a
+/// host of letters, digits, dots and dashes (and maybe a port), and no
+/// spaces or control characters anywhere.
+fn web_page(link: &str) -> bool {
+    let Some(rest) = link.strip_prefix("https://") else {
+        return false;
+    };
+    if link.len() > MAX_LINK || link.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    let host_ok = !host.is_empty()
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+    let port_ok =
+        port.is_none_or(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()));
+    host_ok && port_ok
 }
 
 /// A file mapped into memory, read only. Nothing can write to it while
@@ -349,7 +401,8 @@ impl Mapping {
             .read(true)
             .share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0)
             .open(path)?;
-        let len = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
+        let len = usize::try_from(file.metadata()?.len())
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
         if len < HEADER {
             return Err(std::io::ErrorKind::InvalidData.into());
         }
@@ -503,7 +556,7 @@ mod tests {
         assert_eq!(english.language(), "en");
         assert_eq!(english.info.name, "Open English WordNet");
         assert_eq!(
-            (english.info.name, english.info.link.as_deref()),
+            (english.source(), english.info.link.as_deref()),
             (ENGLISH_NAME, Some(ENGLISH_LINK))
         );
         assert_eq!(find("dog").sources, ["Open English WordNet"]);
@@ -515,9 +568,55 @@ mod tests {
         // Only web pages are opened.
         let info = Info::parse("language=xx\nname=X\nlink=file:///C:/Windows/notepad.exe");
         assert_eq!(
-            (info.language.as_str(), info.name, info.link),
+            (info.language.as_str(), info.name.as_str(), info.link),
             ("xx", "X", None)
         );
+    }
+
+    #[test]
+    fn opens_only_well_formed_web_pages() {
+        for good in [
+            "https://en-word.net/lemma/{}",
+            "https://it.wiktionary.org/wiki/{}",
+            "https://example.com",
+            "https://example.com:8443/w?q={}#top",
+        ] {
+            assert!(web_page(good), "{good}");
+        }
+        let long = format!("https://example.com/{}", "a".repeat(MAX_LINK));
+        for bad in [
+            "http://example.com/{}",
+            "file:///C:/Windows/notepad.exe",
+            "https://",
+            "https:///path",
+            "https://exa mple.com/{}",
+            "https://example.com/{} x",
+            "https://example.com/\t{}",
+            "https://example.com/\u{7}",
+            "https://user@example.com/",
+            "https://example..com/",
+            "https://-example.com/",
+            "https://example.com:/",
+            "https://example.com:80a/",
+            "https://exam_ple.com/",
+            "https://\\server\\share",
+            long.as_str(),
+        ] {
+            assert!(!web_page(bad), "{bad:?}");
+        }
+        let info = Info::parse("language=xx\nname=X\nlink=https://evil.com/ /c calc");
+        assert_eq!(info.link, None);
+    }
+
+    #[test]
+    fn keeps_each_name_once() {
+        let name = format!("Dictionary {}", std::process::id());
+        let first = intern(&name);
+        assert!(std::ptr::eq(first, intern(&name.clone())));
+        assert_eq!(first, name);
+        // Too long a name isn't taken.
+        let long = format!("language=xx\nname={}", "n".repeat(MAX_NAME + 1));
+        assert_eq!(Info::parse(&long).name, "");
     }
 
     #[test]
