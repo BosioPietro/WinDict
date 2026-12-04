@@ -1253,6 +1253,15 @@ impl App {
         (self.mouse_hook, self.focus_hook) = (None, None);
     }
 
+    /// Whether a card that closes on its own, and so needs the dismiss
+    /// hooks, is showing: the app's own, wherever a pinned card swapped in
+    /// for it has put it.
+    fn unpinned_card_visible(&self) -> bool {
+        std::iter::once(&self.card)
+            .chain(&self.pinned)
+            .any(|c| !c.pinned && c.popup.as_ref().is_some_and(|p| p.visible))
+    }
+
     /// A click on the card in `hwnd`.
     fn on_click(&mut self, hwnd: HWND, x: i32, y: i32) {
         let button = self.popup_of(hwnd).and_then(|p| p.button_at(x, y));

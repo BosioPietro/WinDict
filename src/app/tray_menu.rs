@@ -67,6 +67,11 @@ impl App {
         self.menu_closed_at = win::now_ms();
         self.menu_keys.set(self.hwnd, false);
         win::set_timer(self.hwnd, TIMER_MENU_HIDE, HIDE_DONE_MS);
+        // The menu put up Esc and the click and focus hooks: they go with
+        // it, unless a card that closes on its own still needs them.
+        if !self.unpinned_card_visible() {
+            self.remove_dismiss_hooks();
+        }
     }
 
     pub(super) fn menu_hover(&mut self, point: Option<(i32, i32)>) {
