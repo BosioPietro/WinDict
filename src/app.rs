@@ -975,7 +975,9 @@ impl App {
                 Event::Picture(id, url, bytes) => {
                     self.with_request(id, |app| app.on_picture(id, url, bytes))
                 }
-                Event::Glossed(glossed) => self.on_glossed(glossed),
+                Event::Glossed(glossed) => {
+                    self.with_request(glossed.id, |app| app.on_glossed(glossed))
+                }
                 Event::Words(id, words) => self.on_words(id, words),
                 Event::Scanned(id, result) => self.on_scanned(id, result),
                 Event::Installing(language, percent) => self.on_installing(language, percent),

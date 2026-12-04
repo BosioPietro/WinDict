@@ -479,18 +479,17 @@ impl App {
         auto_hide: bool,
     ) {
         self.card.clear_content();
+        let body = Body::Message {
+            title,
+            detail,
+            suggestion: None,
+        };
+        // Pinned, the card says it where it is, and stays open.
+        if self.card.pinned {
+            return self.present_body(Place::Same(Transition::Replace), "WinDict", None, body);
+        }
         let anchor = anchor_or_cursor(anchor);
-        self.show_body(
-            anchor,
-            "WinDict",
-            None,
-            Body::Message {
-                title,
-                detail,
-                suggestion: None,
-            },
-            auto_hide,
-        );
+        self.show_body(anchor, "WinDict", None, body, auto_hide);
     }
 
     pub(super) fn show_body(
