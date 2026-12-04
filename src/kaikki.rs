@@ -158,6 +158,12 @@ struct ExtractSense {
     form_of: Vec<Word>,
     #[serde(default)]
     examples: Vec<Example>,
+    /// Those of the sense alone, where most Wiktionaries but the Italian
+    /// one list them.
+    #[serde(default)]
+    synonyms: Vec<Word>,
+    #[serde(default)]
+    antonyms: Vec<Word>,
 }
 
 impl ExtractSense {
@@ -203,15 +209,18 @@ fn base_form(entries: &[Entry], word: &str) -> Option<String> {
 fn part_of_speech(pos: &str) -> Option<&'static str> {
     Some(match pos {
         "noun" | "name" => "noun",
-        "verb" => "verb",
+        // A participle's own senses ("aperto"), the rest being forms.
+        "verb" | "participle" => "verb",
         "adj" => "adjective",
         "adv" | "adv_phrase" => "adverb",
-        "phrase" => "phrase",
+        "phrase" | "proverb" | "idiom" => "phrase",
         "prep" | "prep_phrase" => "preposition",
         "intj" => "interjection",
         "pron" => "pronoun",
         "conj" => "conjunction",
-        "article" => "article",
+        "article" | "det" => "article",
+        "num" => "numeral",
+        "contraction" => "contraction",
         "abbrev" => "abbreviation",
         _ => return None,
     })
@@ -239,15 +248,11 @@ fn parse(
     let mut meanings: Vec<Meaning> = Vec::new();
     let mut word = None;
     let mut phonetic = None;
-    // A page's synonyms and opposites are the same for each of its parts of
-    // speech.
-    let mut synonyms = Vec::new();
-    let mut antonyms = Vec::new();
     for entry in entries {
         let Some(pos) = part_of_speech(&entry.pos) else {
             continue;
         };
-        let senses: Vec<Sense> = entry
+        let kept: Vec<(&ExtractSense, Sense)> = entry
             .senses
             .iter()
             .filter(|s| !s.is_form())
@@ -269,14 +274,15 @@ fn parse(
                     .map(|x| x.text.trim())
                     .find(|x| !x.is_empty())
                     .map(str::to_owned);
-                Some(Sense {
+                let sense = Sense {
                     text: sentence(gloss),
                     example,
-                })
+                };
+                Some((s, sense))
             })
             .take(max_senses)
             .collect();
-        if senses.is_empty() {
+        if kept.is_empty() {
             continue;
         }
         let word = word.get_or_insert_with(|| entry.word.trim().to_string());
@@ -289,13 +295,33 @@ fn parse(
                 .find(|p| !p.is_empty())
                 .map(str::to_owned);
         }
-        if synonyms.is_empty() && antonyms.is_empty() {
-            synonyms = related(words(&entry.synonyms), word, max_synonyms);
-            antonyms = related(words(&entry.antonyms), word, MAX_ANTONYMS);
-        }
+        // Each part of speech has its own: those of the senses shown, in
+        // their order, then those of the whole entry (the Italian
+        // Wiktionary's, which lists them by part of speech).
+        let synonyms: Vec<&str> = kept
+            .iter()
+            .flat_map(|(s, _)| words(&s.synonyms))
+            .chain(words(&entry.synonyms))
+            .collect();
+        let antonyms: Vec<&str> = kept
+            .iter()
+            .flat_map(|(s, _)| words(&s.antonyms))
+            .chain(words(&entry.antonyms))
+            .collect();
+        let senses = kept.into_iter().map(|(_, sense)| sense).collect();
         add_senses(&mut meanings, pos, senses, max_senses);
+        if let Some(meaning) = meanings.iter_mut().find(|m| m.part_of_speech == pos) {
+            add_related(&mut meaning.synonyms, synonyms, word, max_synonyms);
+            add_related(&mut meaning.antonyms, antonyms, word, MAX_ANTONYMS);
+        }
     }
-    definition(edition, word?, phonetic, meanings, synonyms, antonyms)
+    definition(edition, word?, phonetic, meanings, Vec::new(), Vec::new())
+}
+
+/// Adds to `have` those of `more` that are [`related`] and new, up to `max`.
+fn add_related(have: &mut Vec<String>, more: Vec<&str>, word: &str, max: usize) {
+    let all: Vec<String> = std::mem::take(have);
+    *have = related(all.iter().map(String::as_str).chain(more), word, max);
 }
 
 /// Synonyms or opposites worth showing: words or short phrases, not
@@ -343,8 +369,9 @@ pub fn add_senses(meanings: &mut Vec<Meaning>, pos: &str, senses: Vec<Sense>, ma
     }
 }
 
-/// The definition, the page's synonyms and opposites going with its first
-/// part of speech.
+/// The definition, the page's synonyms and opposites, when it has them
+/// apart from its parts of speech, going with its first, after those it
+/// has of its own.
 pub fn definition(
     edition: &Edition,
     word: String,
@@ -354,8 +381,16 @@ pub fn definition(
     antonyms: Vec<String>,
 ) -> Option<Definition> {
     let first = meanings.first_mut()?;
-    first.synonyms = synonyms;
-    first.antonyms = antonyms;
+    for (have, more) in [
+        (&mut first.synonyms, synonyms),
+        (&mut first.antonyms, antonyms),
+    ] {
+        for w in more {
+            if !have.iter().any(|h| same_word(h, &w)) {
+                have.push(w);
+            }
+        }
+    }
     Some(Definition {
         word,
         language: edition.language.into(),
@@ -438,6 +473,82 @@ mod tests {
             parse(it, &entries, 1, 5).unwrap().meanings[0].senses.len(),
             1
         );
+    }
+
+    #[test]
+    fn finds_the_synonyms_of_each_sense_and_part_of_speech() {
+        // The French Wiktionary lists them by sense; an entry with opposites
+        // and no synonyms doesn't keep the next from having its synonyms.
+        let body = r#"{"word": "clair", "lang_code": "fr", "pos": "adj", "senses": [{"glosses": ["Lumineux"], "synonyms": [{"word": "lumineux"}, {"word": "brillant"}], "antonyms": [{"word": "sombre"}]}, {"glosses": ["Évident"], "synonyms": [{"word": "évident"}, {"word": "lumineux"}]}, {"glosses": ["forme de clairer"], "form_of": [{"word": "clairer"}], "synonyms": [{"word": "ignoré"}]}], "antonyms": [{"word": "obscur"}, {"word": "sombre"}]}
+{"word": "clair", "lang_code": "fr", "pos": "adv", "senses": [{"glosses": ["Clairement"]}], "synonyms": [{"word": "clairement"}]}
+{"word": "clair", "lang_code": "fr", "pos": "noun", "senses": [{"glosses": ["Clarté"], "antonyms": [{"word": "obscurité"}]}]}
+{"word": "clair", "lang_code": "fr", "pos": "adj", "senses": [{"glosses": ["Peu épais"], "synonyms": [{"word": "fluide"}]}]}"#;
+        let fr = edition("fr").unwrap();
+        let def = parse(fr, &fr.entries(body.as_bytes()), 5, 5).unwrap();
+        let parts: Vec<_> = def.meanings.iter().map(|m| &*m.part_of_speech).collect();
+        assert_eq!(parts, ["adjective", "adverb", "noun"]);
+        let adjective = &def.meanings[0];
+        assert_eq!(adjective.senses.len(), 3);
+        assert_eq!(
+            adjective.synonyms,
+            ["lumineux", "brillant", "évident", "fluide"]
+        );
+        assert_eq!(adjective.antonyms, ["sombre", "obscur"]);
+        assert_eq!(def.meanings[1].synonyms, ["clairement"]);
+        assert!(def.meanings[1].antonyms.is_empty());
+        assert!(def.meanings[2].synonyms.is_empty());
+        assert_eq!(def.meanings[2].antonyms, ["obscurité"]);
+        // No more than asked for.
+        let few = parse(fr, &fr.entries(body.as_bytes()), 5, 2).unwrap();
+        assert_eq!(few.meanings[0].synonyms, ["lumineux", "brillant"]);
+    }
+
+    #[test]
+    fn keeps_the_parts_of_speech_worth_reading() {
+        for (pos, named) in [
+            ("det", "article"),
+            ("num", "numeral"),
+            ("proverb", "phrase"),
+            ("idiom", "phrase"),
+            ("contraction", "contraction"),
+            ("participle", "verb"),
+        ] {
+            assert_eq!(part_of_speech(pos), Some(named), "{pos}");
+            assert_ne!(tr().part_of_speech(named), "", "{pos}");
+        }
+        for pos in ["prefix", "suffix", "symbol", "character", "letter"] {
+            assert_eq!(part_of_speech(pos), None, "{pos}");
+        }
+        let body = br#"{"word": "tre", "lang_code": "it", "pos": "num", "senses": [{"glosses": ["numero naturale dopo il due"]}]}
+{"word": "tre", "lang_code": "it", "pos": "det", "senses": [{"glosses": ["in numero di tre"]}]}"#;
+        let it = italian();
+        let def = parse(it, &it.entries(body), 5, 5).unwrap();
+        let parts: Vec<_> = def.meanings.iter().map(|m| &*m.part_of_speech).collect();
+        assert_eq!(parts, ["numeral", "article"]);
+    }
+
+    #[test]
+    fn adds_a_pages_own_synonyms_after_those_of_its_first_part() {
+        let meaning = Meaning {
+            part_of_speech: "noun".into(),
+            senses: vec![Sense {
+                text: "Edificio.".into(),
+                example: None,
+            }],
+            synonyms: vec!["dimora".into()],
+            antonyms: Vec::new(),
+        };
+        let def = definition(
+            italian(),
+            "casa".into(),
+            None,
+            vec![meaning],
+            vec!["Dimora".into(), "abitazione".into()],
+            vec!["strada".into()],
+        )
+        .unwrap();
+        assert_eq!(def.meanings[0].synonyms, ["dimora", "abitazione"]);
+        assert_eq!(def.meanings[0].antonyms, ["strada"]);
     }
 
     #[test]

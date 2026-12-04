@@ -88,6 +88,8 @@ pub const PT: Strings = Strings {
     pos_conjunction: "conjunção",
     pos_article: "artigo",
     pos_abbreviation: "abreviação",
+    pos_numeral: "numeral",
+    pos_contraction: "contração",
     pos_other: "outro",
 
     // The card: translating.

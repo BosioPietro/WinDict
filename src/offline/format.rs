@@ -288,22 +288,34 @@ impl<'a> Dict<'a> {
             if let Some(words) = followed.filter_map(|w| of(&self.entry(w)?)).next() {
                 return Some(words);
             }
+            // A form typed without its accents ("comio"): its base's.
+            let bases = entry
+                .spellings
+                .iter()
+                .filter_map(|s| self.entry(s))
+                .flat_map(|form| form.redirects);
+            if let Some(words) = bases.filter_map(|b| of(&self.entry(&b)?)).next() {
+                return Some(words);
+            }
         }
         None
     }
 
     /// The words of the dictionary's language that `word`, in the language
     /// with code `from`, translates to, best first: the reverse blocks.
+    /// Compounds are tried as they're also written: "e-mail" as "email",
+    /// "ice-cream" as "ice cream".
     pub(super) fn reverse(&self, from: &str, word: &str) -> Option<Vec<String>> {
-        let key = format!("{from}\t{}", word.to_lowercase());
-        let record = self.record(self.reverse, &key)?;
-        let words: Vec<String> = record
-            .split('\n')
-            .skip(1)
-            .filter(|w| !w.is_empty())
-            .map(str::to_string)
-            .collect();
-        (!words.is_empty()).then_some(words)
+        spellings(&word.to_lowercase()).iter().find_map(|word| {
+            let record = self.record(self.reverse, &format!("{from}\t{word}"))?;
+            let words: Vec<String> = record
+                .split('\n')
+                .skip(1)
+                .filter(|w| !w.is_empty())
+                .map(str::to_string)
+                .collect();
+            (!words.is_empty()).then_some(words)
+        })
     }
 }
 
@@ -405,6 +417,17 @@ impl Dict<'_> {
                     return Some((spelling.clone(), written, Found::Spelling));
                 }
             }
+            // An inflected form typed without its accents ("comio" for
+            // "comió"): the base of the form it's spelt as.
+            for spelling in &entry.spellings {
+                let Some(form) = self.entry(spelling) else {
+                    continue;
+                };
+                if let Some((base, base_entry)) = self.base(&form) {
+                    let form = form.display.clone().unwrap_or_else(|| spelling.clone());
+                    return Some((base.to_string(), base_entry, Found::SpeltBase(form)));
+                }
+            }
         }
         None
     }
@@ -430,6 +453,7 @@ impl Dict<'_> {
                 .first()
                 .map(|b| fill(tr().also_form_of, &[("word", b)])),
             Found::Base => Some(fill(tr().base_form_of, &[("word", &word)])),
+            Found::SpeltBase(form) => Some(fill(tr().base_form_of, &[("word", &form)])),
             Found::Spelling => None,
         };
         self.build(&key, &entry, note, detail, source)
@@ -486,6 +510,8 @@ impl Dict<'_> {
                 'c' => "conjunction",
                 't' => "article",
                 'b' => "abbreviation",
+                'u' => "numeral",
+                'k' => "contraction",
                 _ => "noun",
             };
             meanings.push(Meaning {
@@ -510,15 +536,18 @@ impl Dict<'_> {
     }
 }
 
-/// How a word was found: as itself, as a form of its base, or as the
-/// accented word it was typed without its accents.
+/// How a word was found: as itself, as a form of its base, as the
+/// accented word it was typed without its accents, or as the base of the
+/// accented form ("comió") it was typed without them.
 enum Found {
     Itself,
     Base,
     Spelling,
+    SpeltBase(String),
 }
 
-/// The word as selected, plus common spelling variants of compounds.
+/// The word as selected, plus common spelling variants of compounds: open,
+/// hyphenated and closed ("ice cream", "ice-cream", "icecream").
 fn spellings(word: &str) -> Vec<String> {
     let mut out = vec![word.to_string()];
     if !word.contains([' ', '-']) {
@@ -527,7 +556,7 @@ fn spellings(word: &str) -> Vec<String> {
     for v in [
         word.replace('-', " "),
         word.replace(' ', "-"),
-        word.replace('-', ""),
+        word.replace(['-', ' '], ""),
     ] {
         if !out.contains(&v) {
             out.push(v);
@@ -594,7 +623,14 @@ pub(super) mod tests {
     #[test]
     fn lists_compound_spellings() {
         assert_eq!(spellings("e-mail"), ["e-mail", "e mail", "email"]);
-        assert_eq!(spellings("ice cream"), ["ice cream", "ice-cream"]);
+        assert_eq!(
+            spellings("ice cream"),
+            ["ice cream", "ice-cream", "icecream"]
+        );
+        assert_eq!(
+            spellings("well-to do"),
+            ["well-to do", "well to do", "well-to-do", "welltodo"]
+        );
         assert_eq!(spellings("dog"), ["dog"]);
     }
 
@@ -786,6 +822,53 @@ pub(super) mod tests {
         assert_eq!(dict.lemma_of("casa").as_deref(), Some("casa"));
         assert_eq!(dict.lemma_of("citta").as_deref(), Some("cittá"));
         assert_eq!(dict.lemma_of("cane"), None);
+    }
+
+    #[test]
+    fn finds_forms_typed_without_their_accents() {
+        // As tools/wdict.py indexes them: "comio" is "comió" typed without
+        // its accent, which is a form of "comer". A real word isn't taken
+        // for one.
+        let data = file(
+            "language=es\nname=Test",
+            &[
+                ("comer", "Pv0\nTen eat"),
+                ("comio", "Scomió"),
+                ("comió", "Rcomer"),
+                ("papa", "Pn1"),
+                ("papá", "Pn2"),
+            ],
+            &["comer\n\ningerir", "papa\n\npatata", "papá\n\npadre"],
+            &[],
+        );
+        let dict = Dict::open(&data).unwrap();
+        assert_eq!(dict.lemma_of("comio").as_deref(), Some("comer"));
+        assert_eq!(dict.lemma_of("comió").as_deref(), Some("comer"));
+        let def = dict.lookup("comio", Detail::BRIEF, "Test").unwrap();
+        assert_eq!(def.meanings[0].part_of_speech, "verb");
+        assert_eq!(
+            def.note.as_deref(),
+            Some(fill(tr().base_form_of, &[("word", &"comió")]).as_str())
+        );
+        assert_eq!(dict.translations("comio", "en").unwrap(), ["eat"]);
+        assert_eq!(dict.lemma_of("papa").as_deref(), Some("papa"));
+    }
+
+    #[test]
+    fn names_numerals_and_contractions() {
+        let data = file(
+            "language=it\nname=Test",
+            &[("del", "Pk1"), ("tre", "Pu0")],
+            &["tre\n\nnumero", "del\n\ndi il"],
+            &[],
+        );
+        let dict = Dict::open(&data).unwrap();
+        let pos = |word| {
+            let def = dict.lookup(word, Detail::BRIEF, "Test").unwrap();
+            def.meanings[0].part_of_speech.clone()
+        };
+        assert_eq!(pos("tre"), "numeral");
+        assert_eq!(pos("del"), "contraction");
     }
 
     #[test]

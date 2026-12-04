@@ -71,30 +71,9 @@ pub fn gloss(
     preferred: &[LangCode],
     base: &dyn Fn(&str, &str) -> Option<String>,
 ) -> Option<Gloss> {
-    let candidates: Vec<&str> = match language {
-        Some(language) => vec![sections().find(|(code, _)| language == code)?.0],
-        None => candidates(text),
-    };
-    let language = match candidates[..] {
-        [] => return None,
-        // A passage in Japanese, Chinese or Korean isn't cut into words the
-        // lists have until it's glossed, so there's no counting them.
-        [only] if language.is_some() || ["ja", "zh-CN", "ko"].contains(&only) => only,
-        // Told by the commonest words of each, which is quicker than by all;
-        // even a language alone in its script must have enough of the
-        // passage's words to be the one it's in.
-        _ => {
-            let heads: Vec<(&str, String)> = sections()
-                .filter(|(code, _)| candidates.contains(code))
-                .filter_map(|(code, packed)| Some((code, unpack(packed, Some(DETECT_BYTES))?)))
-                .collect();
-            let lists: Vec<(&str, &str)> = heads
-                .iter()
-                .map(|(code, words)| (*code, words.as_str()))
-                .collect();
-            let found = detect(text, &lists, preferred)?;
-            *candidates.iter().find(|code| **code == found)?
-        }
+    let language = match language {
+        Some(language) => sections().find(|(code, _)| language == code)?.0,
+        None => language_of(text, preferred)?,
     };
     let (code, packed) = sections().find(|(code, _)| *code == language)?;
     let words = unpack(packed, None)?;
@@ -104,6 +83,45 @@ pub fn gloss(
         language: LangCode::new(code),
         words: list.uncommon(text, base),
     })
+}
+
+/// The language `text` is likeliest written in, of the 22 WinDict
+/// translates between, by the lists of their commonest words: it needs no
+/// dictionary installed. `prefer` wins a close call ("de la" is Spanish or
+/// French). Nothing when it's in none of them, or has too few of the words
+/// of any to tell.
+#[allow(
+    dead_code,
+    reason = "for `wd translate` and the card's translating to detect with"
+)]
+pub fn detect_language(text: &str, prefer: Option<&str>) -> Option<&'static str> {
+    let preferred: Vec<LangCode> = prefer.map(LangCode::new).into_iter().collect();
+    language_of(text, &preferred)
+}
+
+/// The language `text` is in, the `preferred` ones first in a tie.
+fn language_of(text: &str, preferred: &[LangCode]) -> Option<&'static str> {
+    let candidates = candidates(text);
+    match candidates[..] {
+        [] => None,
+        // A passage in Japanese, Chinese or Korean isn't cut into words the
+        // lists have until it's glossed, so there's no counting them.
+        [only] if ["ja", "zh-CN", "ko"].contains(&only) => Some(only),
+        // Told by the commonest words of each, which is quicker than by all;
+        // even a language alone in its script must have enough of the
+        // passage's words to be the one it's in.
+        _ => {
+            let heads: Vec<(&'static str, String)> = sections()
+                .filter(|(code, _)| candidates.contains(code))
+                .filter_map(|(code, packed)| Some((code, unpack(packed, Some(DETECT_BYTES))?)))
+                .collect();
+            let lists: Vec<(&'static str, &str)> = heads
+                .iter()
+                .map(|(code, words)| (*code, words.as_str()))
+                .collect();
+            detect(text, &lists, preferred)
+        }
+    }
 }
 
 /// [`gloss`], with the base forms the dictionaries in use have.
@@ -795,6 +813,64 @@ mod tests {
         assert_eq!(gloss("ξψζ φχψ ωξζ ψψφ", None, &[], &none), None);
         let given = gloss("ξψζ φχψ", Some(&"el".into()), &[], &none).unwrap();
         assert_eq!(given.language, "el");
+    }
+
+    #[test]
+    fn detects_every_language_without_dictionaries() {
+        let cases = [
+            ("en", "The government announced yesterday that the new measures will come into force next week."),
+            ("it", "Il governo ha annunciato ieri che le nuove misure entreranno in vigore la prossima settimana."),
+            ("fr", "Le gouvernement a annoncé hier que les nouvelles mesures entreront en vigueur la semaine prochaine."),
+            ("de", "Die Regierung hat gestern angekündigt, dass die neuen Maßnahmen nächste Woche in Kraft treten."),
+            ("es", "El gobierno anunció ayer que las nuevas medidas entrarán en vigor la próxima semana."),
+            ("pt", "O governo anunciou ontem que as novas medidas entrarão em vigor na próxima semana."),
+            ("nl", "De regering heeft gisteren aangekondigd dat de nieuwe maatregelen volgende week van kracht worden."),
+            ("sv", "Regeringen meddelade igår att de nya åtgärderna träder i kraft nästa vecka."),
+            ("da", "Regeringen meddelte i går, at de nye foranstaltninger træder i kraft i næste uge."),
+            ("no", "Regjeringen kunngjorde i går at de nye tiltakene trer i kraft neste uke."),
+            ("fi", "Hallitus ilmoitti eilen, että uudet toimenpiteet tulevat voimaan ensi viikolla."),
+            ("pl", "Rząd ogłosił wczoraj, że nowe środki wejdą w życie w przyszłym tygodniu."),
+            ("cs", "Vláda včera oznámila, že nová opatření vstoupí v platnost příští týden."),
+            ("ro", "Guvernul a anunțat ieri că noile măsuri vor intra în vigoare săptămâna viitoare."),
+            ("hu", "A kormány tegnap bejelentette, hogy az új intézkedések jövő héten lépnek hatályba."),
+            ("el", "Η κυβέρνηση ανακοίνωσε χθες ότι τα νέα μέτρα θα τεθούν σε ισχύ την επόμενη εβδομάδα."),
+            ("tr", "Hükümet dün, yeni önlemlerin gelecek hafta yürürlüğe gireceğini açıkladı."),
+            ("ru", "Правительство вчера объявило, что новые меры вступят в силу на следующей неделе."),
+            ("uk", "Уряд учора оголосив, що нові заходи набудуть чинності наступного тижня."),
+            ("ja", "政府は昨日、新しい措置が来週施行されると発表した。"),
+            ("zh-CN", "政府昨天宣布，新措施将于下周生效。"),
+            ("ko", "정부는 어제 새로운 조치가 다음 주에 시행된다고 발표했다."),
+        ];
+        let languages: Vec<&str> = translate::LANGUAGES.iter().map(|(code, _)| *code).collect();
+        assert_eq!(cases.len(), languages.len());
+        for (language, text) in cases {
+            assert!(languages.contains(&language), "{language}");
+            assert_eq!(detect_language(text, None), Some(language), "{text}");
+            // A preference doesn't override what's plain.
+            assert_eq!(detect_language(text, Some("it")), Some(language), "{text}");
+        }
+    }
+
+    #[test]
+    fn detection_prefers_the_language_given_in_a_tie() {
+        assert_eq!(detect_language("de la", Some("es")), Some("es"));
+        assert_eq!(detect_language("de la", Some("fr")), Some("fr"));
+        // An unknown preference is no harm.
+        assert!(detect_language("de la", Some("xx")).is_some());
+    }
+
+    #[test]
+    fn detects_nothing_it_cant_tell() {
+        for text in [
+            "",
+            "   ",
+            "123 456",
+            "مرحبا بالعالم",
+            "ξψζ φχψ ωξζ ψψφ",
+            "qwzx vbnm",
+        ] {
+            assert_eq!(detect_language(text, None), None, "{text}");
+        }
     }
 
     #[test]

@@ -152,6 +152,8 @@ strings! {
     pos_conjunction: "conjunction",
     pos_article: "article",
     pos_abbreviation: "abbreviation",
+    pos_numeral: "numeral",
+    pos_contraction: "contraction",
     pos_other: "other",
 
     // The card: translating.
@@ -614,6 +616,8 @@ impl Strings {
             "conjunction" => self.pos_conjunction,
             "article" => self.pos_article,
             "abbreviation" => self.pos_abbreviation,
+            "numeral" => self.pos_numeral,
+            "contraction" => self.pos_contraction,
             "other" => self.pos_other,
             _ => key,
         }
@@ -710,13 +714,21 @@ mod tests {
         // ones that read the same in the language too.
         const SAME: &[(Language, &[&str])] = &[
             (Language::Italian, &["intro_size", "off", "wikipedia"]),
-            (Language::Spanish, &["intro_size", "general", "wikipedia"]),
+            (
+                Language::Spanish,
+                &["intro_size", "general", "wikipedia", "pos_numeral"],
+            ),
             (
                 Language::French,
-                &["pos_interjection", "pos_article", "animations"],
+                &[
+                    "pos_interjection",
+                    "pos_article",
+                    "pos_contraction",
+                    "animations",
+                ],
             ),
             (Language::German, &["theme_system", "wikipedia"]),
-            (Language::Portuguese, &["intro_size"]),
+            (Language::Portuguese, &["intro_size", "pos_numeral"]),
         ];
         assert_eq!(
             SAME.len(),

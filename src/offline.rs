@@ -96,9 +96,21 @@ fn translate_with(
     to: &str,
 ) -> Option<Translation> {
     let word = dictionary::normalize(word).ok()?;
-    let (dictionary, words) = dictionaries
-        .iter()
-        .find_map(|d| Some((d, d.translate(&word, from, to)?)))?;
+    let found = |word: &str| {
+        dictionaries
+            .iter()
+            .find_map(|d| Some((d, d.translate(word, from, to)?)))
+    };
+    // The other way round, only base forms are listed ("cat", not "cats"):
+    // what the word is a form of is found in its own language's dictionary.
+    let base = || {
+        dictionaries
+            .iter()
+            .filter(|d| *d.language() == *from)
+            .find_map(|d| d.lemma_of(&word))
+            .filter(|base| *base != word)
+    };
+    let (dictionary, words) = found(&word).or_else(|| found(&base()?))?;
     let mut words = words.into_iter();
     let text = words.next()?;
     let terms: Vec<Term> = words
@@ -715,7 +727,13 @@ mod tests {
                 ("gatto", "Pn1\nTen cat"),
             ],
             &["casa\n\nedificio", "gatto\n\nfelino"],
-            &[("en\tcat", "gatto"), ("en\thouse", "casa\ndimora")],
+            &[
+                ("en\tcat", "gatto"),
+                ("en\temail", "posta"),
+                ("en\thouse", "casa\ndimora"),
+                ("en\tice cream", "gelato"),
+                ("en\twalk", "camminare"),
+            ],
         );
         std::fs::write(&path, data).unwrap();
         let italian = Arc::new(open_file(&path, "it").unwrap());
@@ -735,8 +753,22 @@ mod tests {
         assert_eq!(casa.text, "casa");
         assert_eq!(casa.groups[0].terms[0].text, "dimora");
         assert!(translate("cat", "en", "it").unwrap().groups.is_empty());
+        // Through the base form, which the source language's dictionary
+        // knows, and compounds however they're written.
+        assert_eq!(translate("cats", "en", "it").unwrap().text, "gatto");
+        assert_eq!(translate("walked", "en", "it").unwrap().text, "camminare");
+        assert_eq!(translate("Houses", "en", "it").unwrap().text, "casa");
+        assert_eq!(translate("ice-cream", "en", "it").unwrap().text, "gelato");
+        assert_eq!(translate("ice cream", "en", "it").unwrap().text, "gelato");
+        assert_eq!(translate("e-mail", "en", "it").unwrap().text, "posta");
+        // Without the source language's dictionary, no base form.
+        let italian_only = &dictionaries[1..];
+        assert_eq!(translate_with(italian_only, "cats", "en", "it"), None);
+        let cat = translate_with(italian_only, "cat", "en", "it").unwrap();
+        assert_eq!(cat.text, "gatto");
         // Nothing for what isn't there, nor between other languages.
         assert_eq!(translate("dog", "en", "it"), None);
+        assert_eq!(translate("dogs", "en", "it"), None);
         assert_eq!(translate("casa", "it", "fr"), None);
         assert_eq!(translate("house", "en", "de"), None);
         assert_eq!(translate("the house", "en", "it"), None);

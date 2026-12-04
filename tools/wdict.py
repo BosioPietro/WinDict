@@ -26,7 +26,10 @@ An entry is '\\n'-separated lines: the key, then
     P<pos><space-separated synset ids>
     T<language code> <translation>|<translation>   (the word in that language)
 where pos is n (noun), v (verb), a (adjective), r (adverb), p (phrase),
-i (interjection), o (pronoun), e (preposition) or c (conjunction).
+i (interjection), o (pronoun), e (preposition), c (conjunction), t (article),
+b (abbreviation), u (numeral) or k (contraction).
+An accented word's forms are indexed without their accents too, by a key with
+an S line to the form ("comio" -> "comió"), whose R line is its base.
 Synset blocks hold `synsets_per_block` synsets separated by 0x1E, each
 '\\n'-separated: lemmas joined by '|', their antonyms (a group per lemma, in
 the same order, joined by '|', each joined by '\\t'), the definition, then
@@ -38,6 +41,7 @@ line per word of the dictionary's language it translates, best first.
 """
 
 import hashlib
+import os
 import struct
 import unicodedata
 import zlib
@@ -55,17 +59,30 @@ def new_entry():
 
 
 def without_accents(text):
-    return "".join(c for c in unicodedata.normalize("NFD", text) if not unicodedata.combining(c))
+    """`text` without its accents, composed again: what has none to take
+    off, as Korean, comes back as it was, not cut into its parts."""
+    plain = "".join(c for c in unicodedata.normalize("NFD", text) if not unicodedata.combining(c))
+    return unicodedata.normalize("NFC", plain)
 
 
 def add_spellings(entries):
-    """Accented words, as they're often typed: "senor" for "señor"."""
+    """Accented words, as they're often typed: "senor" for "señor", and
+    their forms, "comio" for "comió" (a form of "comer"), which the app
+    follows to their base. A word that's one in its own right, or a form
+    of one, isn't taken for a form typed without its accents."""
     for key, entry in list(entries.items()):
         plain = without_accents(key)
-        if plain != key and entry["pos"]:
-            other = entries.setdefault(plain, new_entry())
-            if not other["pos"] and key not in other["spellings"]:
-                other["spellings"].append(key)
+        if plain == key or not (entry["pos"] or entry["redirects"]):
+            continue
+        other = entries.get(plain)
+        if other is None:
+            other = entries[plain] = new_entry()
+        if entry["pos"]:
+            taken = other["pos"]
+        else:
+            taken = other["pos"] or other["redirects"] or other.get("translations")
+        if not taken and key not in other["spellings"]:
+            other["spellings"].append(key)
 
 
 def deflate(text):
@@ -74,7 +91,9 @@ def deflate(text):
 
 
 def clean(text):
-    return text.replace("\x1e", " ").replace("\n", " ")
+    """A line of a record: nothing in it that would end it, or the record,
+    or (in a key) the list of first keys."""
+    return text.replace("\x1e", " ").replace("\r", " ").replace("\n", " ").replace("\0", "")
 
 
 def write(out, entries, synsets, antonyms, info, reverse=None):
@@ -111,9 +130,10 @@ def write(out, entries, synsets, antonyms, info, reverse=None):
         return [keys[i:i + ENTRIES_PER_BLOCK] for i in range(0, len(keys), ENTRIES_PER_BLOCK)]
 
     def key_bytes(key):
+        # As the record has it, so the blocks are in the order it's found in.
         if isinstance(key, tuple):
             key = key[0] + "\t" + key[1]
-        return key.encode("utf-8")
+        return clean(key).encode("utf-8")
 
     keys = sorted(entries, key=key_bytes)
     entry_blocks = blocks_of(keys)
@@ -145,20 +165,31 @@ def write(out, entries, synsets, antonyms, info, reverse=None):
         key_off += len(key_bytes(block[0])) + 1
         data += packed
 
-    with open(out, "wb") as f:
-        f.write(b"WDIC" + struct.pack("<IIIIIII", VERSION, len(entry_blocks), len(synset_blocks),
-                                      SYNSETS_PER_BLOCK, header_len + len(key_area) + len(reverse_key_area),
-                                      len(info_text), len(reverse_blocks)))
-        for t in entry_table:
-            f.write(struct.pack("<III", *t))
-        for t in synset_table:
-            f.write(struct.pack("<II", *t))
-        for t in reverse_table:
-            f.write(struct.pack("<III", *t))
-        f.write(key_area)
-        f.write(reverse_key_area)
-        f.write(info_text)
-        f.write(data)
+    # Written beside it, then put in its place: a build that fails leaves
+    # the dictionary there was, not half of one.
+    temp = f"{out}.tmp"
+    try:
+        with open(temp, "wb") as f:
+            f.write(b"WDIC" + struct.pack("<IIIIIII", VERSION, len(entry_blocks), len(synset_blocks),
+                                          SYNSETS_PER_BLOCK, header_len + len(key_area) + len(reverse_key_area),
+                                          len(info_text), len(reverse_blocks)))
+            for t in entry_table:
+                f.write(struct.pack("<III", *t))
+            for t in synset_table:
+                f.write(struct.pack("<II", *t))
+            for t in reverse_table:
+                f.write(struct.pack("<III", *t))
+            f.write(key_area)
+            f.write(reverse_key_area)
+            f.write(info_text)
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp, out)
+    except BaseException:
+        if os.path.exists(temp):
+            os.remove(temp)
+        raise
     pairs = sum(len(a) for s in antonyms for a in s)
     translated = sum(len(w) for e in entries.values() for w in e.get("translations", {}).values())
     print(f"{len(keys)} entries, {len(synsets)} synsets, {pairs} antonyms, {translated} translations, "

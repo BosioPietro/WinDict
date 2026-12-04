@@ -34,7 +34,8 @@ NAMES = {"it": "Wikizionario", "en": "Wiktionary", "fr": "Wiktionnaire", "de": "
 # symbols, letters) aren't looked up as words.
 POS = {"noun": "n", "name": "n", "verb": "v", "adj": "a", "adv": "r", "adv_phrase": "r",
        "phrase": "p", "prep_phrase": "e", "intj": "i", "pron": "o", "prep": "e", "conj": "c",
-       "article": "t", "abbrev": "b"}
+       "article": "t", "abbrev": "b", "det": "t", "num": "u", "proverb": "p", "idiom": "p",
+       "contraction": "k", "participle": "v"}  # as part_of_speech in src/kaikki.rs
 MAX_SENSES = 8
 MAX_RELATED = 12
 # Translations kept per language, and words kept per translation the other
@@ -84,6 +85,17 @@ def merged(have, more):
     return (have + [w for w in more if w not in have])[:MAX_RELATED]
 
 
+def add_related(synsets, antonyms, at, synonyms, opposites):
+    """Adds `synonyms` to the lemmas of synset `at`, after the word and those
+    it has, and `opposites` to the word's, each once, at most MAX_RELATED."""
+    lemmas, definition, examples = synsets[at]
+    have = {l.lower() for l in lemmas}
+    room = MAX_RELATED - (len(lemmas) - 1)
+    more = [w for w in synonyms if w.lower() not in have][:max(room, 0)]
+    synsets[at] = (lemmas + more, definition, examples)
+    antonyms[at] = [merged(antonyms[at][0], opposites)] + antonyms[at][1:] + [[] for _ in more]
+
+
 def is_form(sense):
     return "form-of" in sense.get("tags", []) or bool(sense.get("form_of"))
 
@@ -115,7 +127,6 @@ def main(path, language, out):
     # Inflected forms: form -> bases, from form-of senses, then inflection tables.
     bases = {}
     spelt = {}  # key -> ways it's written
-    page = {}  # key -> its page's (synonyms, antonyms)
     reverse = {}  # (code, foreign word in lowercase) -> keys it translates
 
     with open_extract(path) as lines:
@@ -140,7 +151,10 @@ def main(path, language, out):
                 if is_form(s) or not glosses or BROKEN_GLOSS.search(glosses[0]):
                     continue
                 examples = [x["text"].strip() for x in s.get("examples", []) if (x.get("text") or "").strip()]
-                defined.append((glosses[-1].rstrip(" ;:,"), examples))
+                # Most Wiktionaries but the Italian one list synonyms and
+                # opposites by sense.
+                defined.append((glosses[-1].rstrip(" ;:,"), examples,
+                                related(s.get("synonyms", []), word), related(s.get("antonyms", []), word)))
             # The word in the other languages, in the order of its senses.
             found = []
             for t in e.get("translations", []):
@@ -170,40 +184,33 @@ def main(path, language, out):
                 if form and form != key and RELATED_WORD.match(form):
                     bases.setdefault(form, []).append(key)
 
-            # A page's synonyms and opposites are the same for each of its parts
-            # of speech, wherever the extract has them.
-            synonyms, opposites = page.get(key, ([], []))
-            page[key] = (merged(synonyms, related(e.get("synonyms", []), word)),
-                         merged(opposites, related(e.get("antonyms", []), word)))
             # The same part of speech twice (two etymologies): one list of senses,
             # with only the senses there's room for in it.
             at = next((i for i, (p, _, _) in enumerate(entry["pos"]) if p == pos), None)
             sense_ids = entry["pos"][at][2] if at is not None else []
             ids = []
-            for definition, examples in defined[:MAX_SENSES - len(sense_ids)]:
+            for definition, examples, synonyms, opposites in defined[:MAX_SENSES - len(sense_ids)]:
                 ids.append(len(synsets))
-                synsets.append(([word], definition, examples))
-                antonyms.append([[]])
+                # A sense's synonyms are the other lemmas of its synset, and
+                # its opposites the word's, as the app reads them.
+                synsets.append(([word] + synonyms, definition, examples))
+                antonyms.append([opposites] + [[] for _ in synonyms])
             if at is not None:
                 _, total, _ = entry["pos"][at]
                 entry["pos"][at] = (pos, total + len(defined), sense_ids + ids)
             else:
                 entry["pos"].append((pos, len(defined), ids))
+            # Those of the whole entry (the Italian Wiktionary's, by part of
+            # speech) go with its first sense, after the sense's own.
+            first = (ids or sense_ids)[0]
+            add_related(synsets, antonyms, first, related(e.get("synonyms", []), word),
+                        related(e.get("antonyms", []), word))
 
     for key, entry in entries.items():
         # Keep the lowercase form unless the word only appears capitalised ("Roma").
         entry["display"] = key if key in spelt[key] else spelt[key][0]
         for code, words in entry["translations"].items():
             del words[MAX_TRANSLATIONS:]
-        if not entry["pos"]:
-            continue
-        # Synonyms and opposites are listed in the order of the page's parts
-        # of speech, so the first ones are for the first.
-        synonyms, opposites = page[key]
-        first = entry["pos"][0][2][0]
-        lemmas, definition, examples = synsets[first]
-        synsets[first] = (lemmas + synonyms, definition, examples)
-        antonyms[first] = [opposites] + [[] for _ in synonyms]
 
     # The other way round, the commonest words first: "house" is "casa"
     # before it's "magione"; then those it's the first translation of.

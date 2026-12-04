@@ -49,12 +49,25 @@ pub fn available() -> bool {
 
 /// Reads the text in `picture`, in one line. With several recognizers,
 /// it's the one whose language the text it reads turns out to be in, if
-/// any, else the one for the user's languages, first.
+/// any, else the first tried: those of the languages of the dictionaries
+/// in use go first.
 pub fn read(picture: &Picture) -> std::result::Result<Scanned, ScanError> {
+    let languages = offline::languages();
+    let prefer: Vec<&str> = languages.iter().map(|l| l.as_str()).collect();
+    read_preferring(picture, &prefer)
+}
+
+/// [`read`], trying the recognizers for the languages `prefer` ("it",
+/// "zh-CN") first, in that order, then the one for the user's languages,
+/// then the rest, as many as there's time for.
+pub fn read_preferring(
+    picture: &Picture,
+    prefer: &[&str],
+) -> std::result::Result<Scanned, ScanError> {
     unsafe {
         let _ = RoInitialize(RO_INIT_MULTITHREADED);
     }
-    let engines = engines();
+    let engines = engines(prefer);
     if engines.is_empty() {
         return Err(ScanError::NoRecognizer);
     }
@@ -80,28 +93,68 @@ pub fn read(picture: &Picture) -> std::result::Result<Scanned, ScanError> {
     first.ok_or(ScanError::NoText)
 }
 
-/// The recognizers to try, the one for the user's languages first.
-fn engines() -> Vec<OcrEngine> {
-    let mut engines: Vec<OcrEngine> = OcrEngine::TryCreateFromUserProfileLanguages()
-        .ok()
-        .into_iter()
+/// The recognizers to try, in the order [`ranked`] puts them.
+fn engines(prefer: &[&str]) -> Vec<OcrEngine> {
+    let mut user = OcrEngine::TryCreateFromUserProfileLanguages().ok();
+    let user_tag = user.as_ref().and_then(|e| {
+        let tag = e.RecognizerLanguage().and_then(|l| l.LanguageTag()).ok()?;
+        Some(tag.to_string())
+    });
+    let languages: Vec<_> = OcrEngine::AvailableRecognizerLanguages()
+        .map(|l| l.into_iter().collect())
+        .unwrap_or_default();
+    let tags: Vec<String> = languages
+        .iter()
+        .map(|l| l.LanguageTag().map(|t| t.to_string()).unwrap_or_default())
         .collect();
-    let tag = |e: &OcrEngine| e.RecognizerLanguage().and_then(|l| l.LanguageTag()).ok();
-    let first = engines.first().and_then(tag);
-    if let Ok(languages) = OcrEngine::AvailableRecognizerLanguages() {
-        for language in languages {
-            if engines.len() >= MAX_ENGINES {
-                break;
-            }
-            if language.LanguageTag().ok() == first {
-                continue;
-            }
-            if let Ok(engine) = OcrEngine::TryCreateFromLanguage(&language) {
-                engines.push(engine);
-            }
+    let mut engines = Vec::new();
+    // One for the user's languages that doesn't say which still goes first.
+    if user_tag.is_none() {
+        engines.extend(user.take());
+    }
+    for tag in ranked(&tags, user_tag.as_deref(), prefer, MAX_ENGINES) {
+        if engines.len() >= MAX_ENGINES {
+            break;
+        }
+        if user_tag.as_deref() == Some(tag.as_str()) {
+            engines.extend(user.take());
+            continue;
+        }
+        let language = tags.iter().position(|t| *t == tag).map(|i| &languages[i]);
+        if let Some(engine) = language.and_then(|l| OcrEngine::TryCreateFromLanguage(l).ok()) {
+            engines.push(engine);
         }
     }
     engines
+}
+
+/// The language tags of the recognizers to try, at most `max`, in order:
+/// those of the `prefer` languages, in theirs, then the one for the user's
+/// languages (`user`), then the rest of the `available` ones, as Windows
+/// lists them. Each once.
+fn ranked(available: &[String], user: Option<&str>, prefer: &[&str], max: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |tag: &str| {
+        if !tag.is_empty() && out.len() < max && !out.iter().any(|t| t == tag) {
+            out.push(tag.to_string());
+        }
+    };
+    for language in prefer {
+        let language = primary(language);
+        if let Some(tag) = user.filter(|u| primary(u) == language) {
+            add(tag);
+        }
+        for tag in available.iter().filter(|t| primary(t) == language) {
+            add(tag);
+        }
+    }
+    if let Some(tag) = user {
+        add(tag);
+    }
+    for tag in available {
+        add(tag);
+    }
+    out
 }
 
 /// `picture` as Windows takes it to read, enlarged when it's small and
@@ -327,23 +380,33 @@ fn by_windows(text: &str) -> Option<LangCode> {
         let mut found = None;
         if count > 0 && MappingRecognizeText(services, &wide, 0, None, &mut bag).is_ok() {
             if bag.dwRangesCount > 0 && !bag.prgResultRanges.is_null() {
-                let range = &*bag.prgResultRanges;
-                let data = range.pData as *const u16;
-                let len = range.dwDataSize as usize / 2;
-                if !data.is_null() {
-                    let tags = std::slice::from_raw_parts(data, len);
-                    found = tags
-                        .split(|&u| u == 0)
-                        .map(String::from_utf16_lossy)
-                        .filter(|t| !t.is_empty())
-                        .find_map(|t| supported_code(&t));
-                }
+                // Each range of the text has its tags, likeliest first: the
+                // first that's a language it translates, of any range.
+                let ranges =
+                    std::slice::from_raw_parts(bag.prgResultRanges, bag.dwRangesCount as usize);
+                found = ranges.iter().find_map(|range| {
+                    let data = range.pData as *const u16;
+                    if data.is_null() {
+                        return None;
+                    }
+                    let tags = std::slice::from_raw_parts(data, range.dwDataSize as usize / 2);
+                    first_supported(tags)
+                });
             }
             let _ = MappingFreePropertyBag(&bag);
         }
         let _ = MappingFreeServices(services);
         found.map(LangCode::from)
     }
+}
+
+/// The first of `tags`, a list of language tags each ending in a NUL, as
+/// Windows gives them, that's a language it can be translated from.
+fn first_supported(tags: &[u16]) -> Option<&'static str> {
+    tags.split(|&u| u == 0)
+        .map(String::from_utf16_lossy)
+        .filter(|t| !t.is_empty())
+        .find_map(|t| supported_code(&t))
 }
 
 /// The code of the language with tag `tag` ("en-US", "zh-Hans") it can
@@ -393,6 +456,50 @@ mod tests {
             by_script("Tolstoy wrote Война и мир in many long years"),
             None
         );
+    }
+
+    #[test]
+    fn tries_the_preferred_languages_first() {
+        let available: Vec<String> = ["en-US", "fr-FR", "de-DE", "it-IT", "zh-Hans-CN", "nb-NO"]
+            .map(String::from)
+            .to_vec();
+        let ranked = |user, prefer: &[&str], max| ranked(&available, user, prefer, max);
+        // Without a preference: the user's, then as Windows lists them.
+        assert_eq!(
+            ranked(Some("de-DE"), &[], 4),
+            ["de-DE", "en-US", "fr-FR", "it-IT"]
+        );
+        // The preferred ones first, in their order, even past the cap.
+        assert_eq!(
+            ranked(Some("en-US"), &["it", "zh-CN"], 4),
+            ["it-IT", "zh-Hans-CN", "en-US", "fr-FR"]
+        );
+        assert_eq!(
+            ranked(Some("en-US"), &["no", "en", "it"], 2),
+            ["nb-NO", "en-US"]
+        );
+        // A preference that is the user's isn't tried twice, nor one with
+        // no recognizer at all.
+        assert_eq!(
+            ranked(Some("it-IT"), &["it", "ja"], 3),
+            ["it-IT", "en-US", "fr-FR"]
+        );
+        assert_eq!(ranked(None, &["fr"], 2), ["fr-FR", "en-US"]);
+        assert_eq!(ranked(None, &[], 0), Vec::<String>::new());
+        assert_eq!(super::ranked(&[], Some("en-US"), &["it"], 4), ["en-US"]);
+    }
+
+    #[test]
+    fn finds_a_language_among_windows_tags() {
+        let tags = |list: &[&str]| -> Vec<u16> {
+            list.iter()
+                .flat_map(|t| t.encode_utf16().chain([0]))
+                .collect()
+        };
+        assert_eq!(first_supported(&tags(&["und", "it-IT", "en"])), Some("it"));
+        assert_eq!(first_supported(&tags(&["zh-Hans"])), Some("zh-CN"));
+        assert_eq!(first_supported(&tags(&["vi", "ar"])), None);
+        assert_eq!(first_supported(&[]), None);
     }
 
     #[test]
