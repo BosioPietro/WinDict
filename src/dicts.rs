@@ -101,7 +101,7 @@ pub fn name(language: &str) -> String {
 /// setting.
 pub fn install(download: &Download, mut progress: impl FnMut(u32)) -> Result<bool, String> {
     let dir = offline::dicts_dir();
-    let path = dir.join(format!("{}.wdict", download.language));
+    let path = download.path();
     let file = download.file();
     if in_place(&file, &path) {
         return Ok(false);
@@ -111,6 +111,26 @@ pub fn install(download: &Download, mut progress: impl FnMut(u32)) -> Result<boo
     // It was checked as it was fetched.
     let _ = std::fs::write(checked(&path), file.sha256);
     Ok(true)
+}
+
+/// Whether `download` has been downloaded: its file is in its place. It
+/// may be another version's, which [`install`] would fetch again.
+pub fn installed(download: &Download) -> bool {
+    download.path().is_file()
+}
+
+/// Deletes `download`'s file, and the note that it was checked. Returns
+/// whether there was one to delete.
+pub fn remove(download: &Download) -> Result<bool, String> {
+    let path = download.path();
+    match std::fs::remove_file(&path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(checked(&path));
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// Whether the file at `path` is `file`. It's read through and hashed
@@ -284,6 +304,11 @@ impl Download {
     /// How big it is to download, in whole megabytes.
     pub fn megabytes(&self) -> u64 {
         (self.size + 500_000) / 1_000_000
+    }
+
+    /// Where it's kept once it's downloaded.
+    fn path(&self) -> PathBuf {
+        offline::dicts_dir().join(format!("{}.wdict", self.language))
     }
 
     /// The file it's downloaded from, as it must be.

@@ -30,18 +30,163 @@ fn indent_after(widths: impl Iterator<Item = usize>) -> usize {
 /// read.
 const MAX_COLUMNS: usize = 88;
 
+/// The longest a Google Translate link is printed with the text in it:
+/// longer, it's a wall of percent signs no one would click through.
+const MAX_LINK_TEXT: usize = 300;
+
 /// What's being waited for, on stderr while it's a console, rubbed out
 /// again once it's dropped.
 pub(super) struct Waiting(usize);
 
 impl Waiting {
     pub(super) fn show(text: &str) -> Waiting {
-        if !io::stderr().is_terminal() {
+        if !io::stderr().is_terminal() || super::quiet() {
             return Waiting(0);
         }
         eprint!("{text}");
-        Waiting(text.chars().count())
+        Waiting(width(text))
     }
+}
+
+/// How many columns a terminal gives `c`: none for combining marks and
+/// other zero-width characters, two for East Asian wide and fullwidth
+/// ones and emoji, one for the rest.
+fn char_width(c: char) -> usize {
+    let c = c as u32;
+    const ZERO: &[(u32, u32)] = &[
+        (0x0300, 0x036F),
+        (0x0483, 0x0489),
+        (0x0591, 0x05BD),
+        (0x05BF, 0x05C7),
+        (0x0610, 0x061A),
+        (0x064B, 0x065F),
+        (0x0670, 0x0670),
+        (0x06D6, 0x06ED),
+        (0x0900, 0x0903),
+        (0x093A, 0x094F),
+        (0x0E31, 0x0E31),
+        (0x0E34, 0x0E3A),
+        (0x0E47, 0x0E4E),
+        (0x1AB0, 0x1AFF),
+        (0x1DC0, 0x1DFF),
+        (0x200B, 0x200F),
+        (0x2060, 0x2064),
+        (0x20D0, 0x20FF),
+        (0x302A, 0x302F),
+        (0x3099, 0x309A),
+        (0xFE00, 0xFE0F),
+        (0xFE20, 0xFE2F),
+        (0xFEFF, 0xFEFF),
+        (0xE0100, 0xE01EF),
+    ];
+    const WIDE: &[(u32, u32)] = &[
+        (0x1100, 0x115F),
+        (0x231A, 0x231B),
+        (0x2329, 0x232A),
+        (0x23E9, 0x23EC),
+        (0x25FD, 0x25FE),
+        (0x2614, 0x2615),
+        (0x26AA, 0x26AB),
+        (0x26BD, 0x26BE),
+        (0x26CE, 0x26CE),
+        (0x26D4, 0x26D4),
+        (0x26EA, 0x26EA),
+        (0x26F5, 0x26F5),
+        (0x26FA, 0x26FA),
+        (0x26FD, 0x26FD),
+        (0x2705, 0x2705),
+        (0x274C, 0x274C),
+        (0x2753, 0x2755),
+        (0x2757, 0x2757),
+        (0x2795, 0x2797),
+        (0x2B1B, 0x2B1C),
+        (0x2E80, 0x303E),
+        (0x3041, 0x33FF),
+        (0x3400, 0x4DBF),
+        (0x4E00, 0x9FFF),
+        (0xA000, 0xA4CF),
+        (0xA960, 0xA97F),
+        (0xAC00, 0xD7A3),
+        (0xF900, 0xFAFF),
+        (0xFE10, 0xFE19),
+        (0xFE30, 0xFE6F),
+        (0xFF00, 0xFF60),
+        (0xFFE0, 0xFFE6),
+        (0x16FE0, 0x18AFF),
+        (0x1B000, 0x1B2FF),
+        (0x1F004, 0x1F004),
+        (0x1F0CF, 0x1F0CF),
+        (0x1F18E, 0x1F18E),
+        (0x1F191, 0x1F19A),
+        (0x1F200, 0x1F251),
+        (0x1F300, 0x1F64F),
+        (0x1F680, 0x1F6FF),
+        (0x1F7E0, 0x1F7EB),
+        (0x1F90C, 0x1F9FF),
+        (0x1FA70, 0x1FAFF),
+        (0x20000, 0x2FFFD),
+        (0x30000, 0x3FFFD),
+    ];
+    let within = |ranges: &[(u32, u32)]| {
+        ranges
+            .binary_search_by(|&(start, end)| {
+                if end < c {
+                    std::cmp::Ordering::Less
+                } else if start > c {
+                    std::cmp::Ordering::Greater
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .is_ok()
+    };
+    if c < 0x300 {
+        1
+    } else if within(ZERO) {
+        0
+    } else if within(WIDE) {
+        2
+    } else {
+        1
+    }
+}
+
+/// How many columns `text` takes in a terminal, see [`char_width`].
+pub(super) fn width(text: &str) -> usize {
+    text.chars().map(char_width).sum()
+}
+
+/// `text` as a translation into or out of `language` is shown: with a
+/// capital, unless it's German, where a capital makes a word a noun
+/// ("essen", to eat; "Essen", food), so the translator's case is kept.
+fn display_case<'a>(text: &'a str, language: &str) -> Cow<'a, str> {
+    let base = language.split('-').next().unwrap_or(language);
+    match base.eq_ignore_ascii_case("de") {
+        true => Cow::Borrowed(text),
+        false => Cow::Owned(capitalize(text)),
+    }
+}
+
+/// The page a translation from `from` into `to` comes from, if there's
+/// one to show: Google Translate's with the text in it, unless that's too
+/// long to print, then its page for the two languages; a dictionary's on
+/// this PC, its page for the word or for the translation.
+fn translation_url(
+    source: &str,
+    text: &str,
+    translation: &str,
+    from: &str,
+    to: &str,
+) -> Option<String> {
+    if source != translate::GOOGLE {
+        return offline::translation_link(source, text, translation, from);
+    }
+    let base = format!("https://translate.google.com/?sl={from}&tl={to}");
+    let encoded = dictionary::percent_encode(text);
+    Some(match encoded.len() <= MAX_LINK_TEXT {
+        true => format!("{base}&text={encoded}&op=translate"),
+        false => format!("{base}&op=translate"),
+    })
 }
 
 impl Drop for Waiting {
@@ -141,6 +286,11 @@ impl Printer {
         self.line(0, (Style::Plain, ""), 0, spans);
     }
 
+    /// A line of its own, as it is.
+    pub(super) fn said(&mut self, text: &str) {
+        self.text(&[(Style::Plain, text)]);
+    }
+
     fn blank(&mut self) {
         let _ = writeln!(self.out);
     }
@@ -155,7 +305,7 @@ impl Printer {
         }
         self.text(&title);
         let grouped = !def.others.is_empty();
-        for section in def.sections() {
+        for (i, section) in def.sections().enumerate() {
             if grouped {
                 self.blank();
                 let name = dicts::name(&section.language);
@@ -163,6 +313,10 @@ impl Printer {
                 // The base form of what was looked up.
                 if !same_word(&section.word, &def.word) {
                     heading.push((Style::Faint, &section.word));
+                }
+                // How it's said in this language: the first's is the title's.
+                if let (true, Some(phonetic)) = (i > 0, &section.phonetic) {
+                    heading.push((Style::Faint, phonetic));
                 }
                 self.text(&heading);
             }
@@ -223,9 +377,9 @@ impl Printer {
         } else {
             Style::Strong
         };
-        self.text(&[(style, &capitalize(&translation.text))]);
+        self.text(&[(style, &display_case(&translation.text, to))]);
         if let Some(context) = &translation.context {
-            let quoted = format!("\u{201C}{}\u{201D}", capitalize(context));
+            let quoted = format!("\u{201C}{}\u{201D}", display_case(context, to));
             self.text(&[(Style::Quote, &quoted)]);
         }
         for group in &translation.groups {
@@ -235,21 +389,19 @@ impl Printer {
                 pos => tr().part_of_speech(pos),
             };
             self.text(&[(Style::Accent, &label.to_uppercase())]);
-            let indent = indent_after(group.terms.iter().map(|t| t.text.chars().count()));
+            let indent = indent_after(group.terms.iter().map(|t| width(&t.text)));
             for term in &group.terms {
-                let word = capitalize(&term.text);
-                let back = capitalize(&term.back.join(", "));
+                // The terms are in the language it's into; what they mean
+                // back, in the one it's from.
+                let word = display_case(&term.text, to);
+                let back = term.back.join(", ");
+                let back = display_case(&back, from);
                 self.line(2, (Style::Plain, &word), indent, &[(Style::Faint, &back)]);
             }
         }
         self.blank();
         let source = translation.source;
-        let url = (source == translate::GOOGLE).then(|| {
-            format!(
-                "https://translate.google.com/?sl={from}&tl={to}&text={}&op=translate",
-                dictionary::percent_encode(text)
-            )
-        });
+        let url = translation_url(source, text, &translation.text, from, to);
         self.source(source, url.as_deref());
     }
 
@@ -266,7 +418,7 @@ impl Printer {
             self.text(&[(Style::Faint, tr().gloss_none)]);
             return;
         }
-        let indent = indent_after(glossary.iter().map(|(w, _)| w.chars().count()));
+        let indent = indent_after(glossary.iter().map(|(w, _)| width(w)));
         for (word, def) in glossary {
             let mut spans = Vec::new();
             let sense = def.as_ref().and_then(|def| {
@@ -298,6 +450,25 @@ impl Printer {
         }
         self.blank();
         self.source(tr().wikipedia, Some(&article.url));
+    }
+
+    /// Each dictionary words can be looked up in offline: its code, its
+    /// name, and whether it's on this PC and in use, or how big it is to
+    /// download.
+    pub(super) fn dictionaries(&mut self, dictionaries: &[json::Dictionary]) {
+        let names: Vec<String> = dictionaries
+            .iter()
+            .map(|d| format!("{:<5} {}", d.language, d.name))
+            .collect();
+        let indent = indent_after(names.iter().map(|n| width(n)));
+        for (dictionary, name) in dictionaries.iter().zip(&names) {
+            let status = dictionary.status();
+            let style = match dictionary.installed {
+                true => Style::Plain,
+                false => Style::Faint,
+            };
+            self.line(2, (Style::Strong, name), indent, &[(style, &status)]);
+        }
     }
 
     /// Where the answer comes from, and its page there, if it has one.
@@ -344,7 +515,7 @@ unsafe fn console(styles: bool) -> Option<Console> {
 /// DEL and C1, CSI among them), so what dictionaries, translators and
 /// `.wdict` files send can't move the cursor, retitle the window or
 /// otherwise drive the terminal it's printed to.
-fn clean(text: &str) -> Cow<'_, str> {
+pub(super) fn clean(text: &str) -> Cow<'_, str> {
     let unsafe_char = |c: char| c.is_control() && c != '\n';
     match text.contains(unsafe_char) {
         true => text.chars().filter(|&c| !unsafe_char(c)).collect(),
@@ -375,7 +546,7 @@ fn wrap(
     let lead = (lead.0, &*lead_text);
     let mut out = " ".repeat(margin);
     paint(&mut out, lead);
-    let mut column = margin + lead.1.chars().count();
+    let mut column = margin + width(lead.1);
     let mut start = true;
     for &(style, text) in spans {
         for word in text.split_whitespace() {
@@ -384,7 +555,7 @@ fn wrap(
                 continue;
             }
             let word = &*word;
-            let width = word.chars().count();
+            let width = width(word);
             if start {
                 let to = indent.max(column + usize::from(!lead.1.is_empty()));
                 out.push_str(&" ".repeat(to - column));
@@ -412,7 +583,7 @@ fn mark(text: &str, marked: &[Range<usize>], columns: usize, styled: bool) -> St
     let (mut start, mut column) = (0, 0);
     for word in text.split(' ') {
         let end = start + word.len();
-        let width = clean(word).chars().count();
+        let width = width(&clean(word));
         if column > 0 && column + 1 + width > columns {
             out.push('\n');
             column = 0;
@@ -496,6 +667,72 @@ mod tests {
             true,
         );
         assert_eq!(styled, "\x1b[1mrun\x1b[0m x");
+    }
+
+    #[test]
+    fn measures_what_terminals_show() {
+        assert_eq!(width("cat"), 3);
+        assert_eq!(width("caffè"), 5);
+        // Wide: CJK, kana, hangul, fullwidth forms and emoji.
+        assert_eq!(width("日本語"), 6);
+        assert_eq!(width("ひらがな"), 8);
+        assert_eq!(width("한국어"), 6);
+        assert_eq!(width("ＡＢ"), 4);
+        assert_eq!(width("😀"), 2);
+        assert_eq!(width("a日b"), 4);
+        // Combining marks and zero-width characters take no room.
+        assert_eq!(width("e\u{301}"), 1);
+        assert_eq!(width("a\u{200B}b"), 2);
+        assert_eq!(width("\u{2764}\u{FE0F}"), 1);
+    }
+
+    #[test]
+    fn wraps_wide_text_by_its_width() {
+        let plain = (Style::Plain, "");
+        // Each word is 4 columns, though 2 characters.
+        let spans = [(Style::Plain, "日本 日本 日本")];
+        assert_eq!(wrap(0, plain, 0, &spans, 9, false), "日本 日本\n日本");
+        assert_eq!(wrap(0, plain, 0, &spans, 8, false), "日本\n日本\n日本");
+        // A wide lead pushes its text along by its width.
+        let lead = (Style::Strong, "猫");
+        assert_eq!(
+            wrap(0, lead, 0, &[(Style::Plain, "cat")], 80, false),
+            "猫 cat"
+        );
+        assert_eq!(
+            wrap(0, lead, 4, &[(Style::Plain, "cat")], 80, false),
+            "猫  cat"
+        );
+        assert_eq!(mark("東京 大阪 京都", &[], 10, false), "東京 大阪\n京都");
+        assert_eq!(indent_after(["日本語"].iter().map(|w| width(w))), 10);
+    }
+
+    #[test]
+    fn keeps_the_case_of_german() {
+        assert_eq!(display_case("essen", "de"), "essen");
+        assert_eq!(display_case("Essen", "de"), "Essen");
+        assert_eq!(display_case("essen", "de-AT"), "essen");
+        assert_eq!(display_case("mangiare", "it"), "Mangiare");
+        assert_eq!(display_case("to eat", "en"), "To eat");
+        assert_eq!(display_case("", "fr"), "");
+    }
+
+    #[test]
+    fn links_translations_shortly() {
+        let short = translation_url(translate::GOOGLE, "cat", "gatto", "en", "it").unwrap();
+        assert_eq!(
+            short,
+            "https://translate.google.com/?sl=en&tl=it&text=cat&op=translate"
+        );
+        // A long passage isn't put in the link.
+        let long = "word ".repeat(1000);
+        let link = translation_url(translate::GOOGLE, &long, "x", "en", "zh-CN").unwrap();
+        assert_eq!(
+            link,
+            "https://translate.google.com/?sl=en&tl=zh-CN&op=translate"
+        );
+        // Nor is the page of a source that's no dictionary in use.
+        assert_eq!(translation_url("Nowhere", "cat", "gatto", "en", "it"), None);
     }
 
     #[test]

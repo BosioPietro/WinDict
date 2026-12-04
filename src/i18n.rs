@@ -355,11 +355,14 @@ strings! {
         "  wd [define] <word> [options]    Look up a word or a short phrase\n",
         "  wd translate <text> [options]   Translate a word, a phrase or a passage\n",
         "  wd gloss <text> [options]       Pick out a passage\u{2019}s uncommon words\n",
+        "  wd dicts                        List the dictionaries for offline use\n",
+        "  wd dicts install <language>     Download one; remove deletes it\n",
         "  wd help                         Show this\n",
         "\n",
         "define, translate and gloss can be shortened to d, t and g. With no text,\n",
         "it\u{2019}s read from what\u{2019}s piped in, as in: Get-Clipboard | wd t\n",
         "After --, it\u{2019}s all text, even a word like help or -5: wd -- help\n",
+        "The options under All can go before the command too: wd --json t cat\n",
         "\n",
         "Looking up:\n",
         "  -l, --lang <language>   Only in this language, like it or Italian\n",
@@ -367,6 +370,7 @@ strings! {
         "  -s, --synonyms <n>      Similar words per part of speech, 0 for none\n",
         "      --examples          Show the example sentences\n",
         "      --no-examples       Leave them out\n",
+        "      --no-wikipedia      Don\u{2019}t look names up on Wikipedia\n",
         "\n",
         "Translating:\n",
         "  -f, --from <language>   The language it\u{2019}s in, like en or English\n",
@@ -379,6 +383,7 @@ strings! {
         "      --online            Use the online dictionaries and translators\n",
         "      --offline           Use only the dictionaries on this PC\n",
         "      --json              Print the answer as JSON\n",
+        "  -q, --quiet             Leave out hints and warnings\n",
         "  -V, --version           Show the version\n",
         "  -h, --help              Show this\n",
         "\n",
@@ -404,6 +409,25 @@ strings! {
     cli_unknown_language: "\u{201C}{language}\u{201D} isn\u{2019}t a language WinDict translates.",
     /// After `translate_ambiguous`. `{from}`, `{to}`.
     cli_guessed_direction: "It was translated from {from} into {to}: --from or --to chooses.",
+    /// What `wd dicts` says of English's.
+    cli_dicts_built_in: "built in",
+    cli_dicts_installed: "installed",
+    /// `{megabytes}`.
+    cli_dicts_available: "not installed, {megabytes} MB to download",
+    /// A dictionary the settings have words looked up in.
+    cli_dicts_in_use: "in use",
+    cli_dicts_usage: "wd dicts takes install or remove and a language, as in: wd dicts install it",
+    /// `{language}`, as it calls itself ("Italiano"), here and below.
+    cli_dict_installed: "{language} is installed.",
+    cli_dict_removed: "{language} was removed.",
+    cli_dict_not_installed: "{language} isn\u{2019}t installed.",
+    cli_dict_built_in: "{language} is built in: there\u{2019}s nothing to install or remove.",
+    cli_dict_unavailable: "There\u{2019}s no {language} dictionary to download.",
+    cli_dict_install_failed: "{language} couldn\u{2019}t be installed",
+    cli_dict_remove_failed: "{language} couldn\u{2019}t be removed",
+    cli_dict_still_chosen: "WinDict downloads it again while it\u{2019}s chosen in its settings.",
+    /// `{language}`, `{code}`.
+    cli_dictionary_missing: "There\u{2019}s no {language} dictionary on this PC: wd dicts install {code} downloads it.",
 
     // Errors, which reach the user as the detail of a message.
     /// `{hotkey}`.
