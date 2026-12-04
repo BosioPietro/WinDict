@@ -169,7 +169,14 @@ pub fn languages() -> Vec<LangCode> {
 pub fn set_languages(languages: &[LangCode]) -> Result<(), String> {
     let mut dictionaries = Vec::new();
     let mut errors = Vec::new();
+    // Each once, where it's first preferred.
+    let mut unique: Vec<&LangCode> = Vec::new();
     for language in languages {
+        if !unique.contains(&language) {
+            unique.push(language);
+        }
+    }
+    for language in unique {
         match open(language) {
             Ok(dictionary) => dictionaries.push(dictionary),
             Err(e) => errors.push(e),

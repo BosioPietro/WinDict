@@ -314,11 +314,9 @@ fn define(args: &Args, config: &Config, out: &mut Printer) -> ExitCode {
         std::thread::spawn(move || wikipedia::find(&titles))
     });
     let online = use_online.then(|| {
-        // The word the offline entry is of, when it's a form of another.
-        let key = match &local {
-            Some(def) => def.word.to_lowercase(),
-            None => word.clone(),
-        };
+        // In each language, the word its offline entry is of, when it's a
+        // form of another; else the word asked for.
+        let queries = online::queries(&word, local.as_ref(), &languages);
         // As each dictionary writes it, and as it was given.
         let in_dictionaries: Vec<_> = local
             .iter()
@@ -329,7 +327,7 @@ fn define(args: &Args, config: &Config, out: &mut Printer) -> ExitCode {
             as_given: Some(written.as_str()),
             in_dictionaries: &in_dictionaries,
         };
-        online::lookup(&key, spelt, detail, &languages)
+        online::lookup(&queries, spelt, detail)
     });
     let result = match (local, online) {
         (Some(local), online) => Lookup::Found(dictionary::merge(
@@ -525,27 +523,27 @@ fn gloss_text(args: &Args, config: &Config, out: &mut Printer) -> ExitCode {
     let mut found: Vec<Option<Definition>> = words.iter().map(|w| local(w)).collect();
     if args.online.unwrap_or(config.online_lookup) && found.iter().any(Option::is_none) {
         let _waiting = Waiting::show(tr().looking_up);
-        let languages = std::slice::from_ref(&language);
+        let language = &language;
         std::thread::scope(|scope| {
-            let lookups: Vec<_> =
-                (words.iter().zip(&found))
-                    .map(|(given, def)| {
-                        let word = dictionary::normalize(given)
-                            .ok()
-                            .filter(|_| def.is_none())?;
-                        // As the passage writes it.
-                        let written = online::Written {
-                            as_given: Some(*given),
-                            in_dictionaries: &[],
-                        };
-                        Some(scope.spawn(move || {
-                            online::lookup(&word, written, Detail::BRIEF, languages)
-                        }))
-                    })
-                    .collect();
+            let lookups: Vec<_> = (words.iter().zip(&found))
+                .map(|(given, def)| {
+                    let word = dictionary::normalize(given)
+                        .ok()
+                        .filter(|_| def.is_none())?;
+                    // As the passage writes it.
+                    let written = online::Written {
+                        as_given: Some(*given),
+                        in_dictionaries: &[],
+                    };
+                    Some(scope.spawn(move || {
+                        let queries = [(language.clone(), word)];
+                        online::lookup(&queries, written, Detail::BRIEF)
+                    }))
+                })
+                .collect();
             for (def, lookup) in found.iter_mut().zip(lookups) {
                 if let Some(Ok(Lookup::Found(online))) = lookup.map(|l| l.join()) {
-                    *def = online.only(&language);
+                    *def = online.only(language);
                 }
             }
         });

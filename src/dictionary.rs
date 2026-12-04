@@ -26,11 +26,16 @@ pub struct Definition {
 }
 
 impl Definition {
-    /// Leaves out the example sentences, when they're turned off.
+    /// Leaves out the example sentences, when they're turned off, in every
+    /// language's part.
     pub fn without_examples(mut self) -> Definition {
         for sense in self.meanings.iter_mut().flat_map(|m| &mut m.senses) {
             sense.example = None;
         }
+        self.others = std::mem::take(&mut self.others)
+            .into_iter()
+            .map(Definition::without_examples)
+            .collect();
         self
     }
 
@@ -77,7 +82,17 @@ pub fn combine(mut sections: Vec<Definition>, order: &[LangCode]) -> Option<Defi
     };
     // Stable: those in no known order stay as they came.
     sections.sort_by_key(rank);
-    let mut sections = sections.into_iter().flat_map(Definition::into_sections);
+    // Each language once: the first part found in it.
+    let mut seen: Vec<LangCode> = Vec::new();
+    let mut sections = (sections.into_iter())
+        .flat_map(Definition::into_sections)
+        .filter(|s| {
+            let new = !seen.contains(&s.language);
+            if new {
+                seen.push(s.language.clone());
+            }
+            new
+        });
     let mut lead = sections.next()?;
     lead.others = sections.collect();
     Some(lead)
@@ -547,6 +562,41 @@ mod tests {
             .iter()
             .flat_map(|m| &m.senses)
             .all(|s| s.example.is_none()));
+        // In the other languages' parts too, and as the settings ask.
+        let has_examples = |d: &Definition| {
+            d.sections()
+                .flat_map(|s| &s.meanings)
+                .flat_map(|m| &m.senses)
+                .any(|s| s.example.is_some())
+        };
+        let mut both = entry(None, &["verb"], Vec::new());
+        both.others = vec![italian("correre", &["verb", "noun"], Vec::new())];
+        assert!(has_examples(&both.others[0]));
+        let shown = Detail {
+            senses: 3,
+            synonyms: 0,
+            examples: true,
+        };
+        assert!(has_examples(&shown.apply(both.clone())));
+        let without = Detail::BRIEF.apply(both.clone());
+        assert_eq!(without.others.len(), 1);
+        assert!(!has_examples(&without));
+        assert!(!has_examples(&both.without_examples()));
+    }
+
+    #[test]
+    fn combines_each_language_once() {
+        let en = entry(None, &["verb"], vec![WORDNET]);
+        let it = italian("correre", &["verb"], vec!["Wikizionario"]);
+        let again = italian("corsa", &["noun"], vec![WIKTIONARY]);
+        let order = [
+            LangCode::new("en"),
+            LangCode::new("it"),
+            LangCode::new("it"),
+        ];
+        let all = combine(vec![it, en.clone(), again, en], &order).unwrap();
+        let words: Vec<_> = all.sections().map(|s| (&*s.language, &*s.word)).collect();
+        assert_eq!(words, [("en", "run"), ("it", "correre")]);
     }
 
     #[test]

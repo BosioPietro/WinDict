@@ -16,13 +16,9 @@ impl App {
         self.speaker.stop();
         self.card.current = Some(query.clone());
         self.card.local = offline::lookup(&word, detail).and_then(|def| query.within(def));
-        let online_key = Query {
-            word: match &self.card.local {
-                Some(def) => def.word.to_lowercase(),
-                None => word.clone(),
-            },
-            language: query.language.clone(),
-        };
+        // What's asked online follows from the query and the offline entry
+        // for it, so the query is what the answer is remembered under.
+        let online_key = query.clone();
         let online = self.cache.get(&online_key);
         self.card.reading = None;
         self.ask_wikipedia(&query);
@@ -56,6 +52,9 @@ impl App {
             Some(language) => vec![language.clone()],
             None => offline::languages(),
         };
+        // Each in its own word: the base form its dictionary found, or else
+        // the word as it was asked for.
+        let queries = online::queries(&word, self.card.local.as_ref(), &languages);
         // As each dictionary writes it ("Haus"), and as it was selected or
         // typed: the sources online tell one case from another.
         let in_dictionaries: Vec<_> = self
@@ -71,7 +70,7 @@ impl App {
                 as_given: as_given.as_deref(),
                 in_dictionaries: &in_dictionaries,
             };
-            let result = online::lookup(&online_key.word, written, detail, &languages);
+            let result = online::lookup(&queries, written, detail);
             events.send(Event::Looked(Looked {
                 id,
                 query: online_key,

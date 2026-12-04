@@ -57,6 +57,34 @@ fn spellings(word: &str, written: Written, language: &str) -> Vec<String> {
     out
 }
 
+/// What each of `languages` is looked up under online, each language once:
+/// where the offline dictionaries found the word, the word they have there
+/// (its base form, "case" → "casa", whose pronunciation and parts of speech
+/// are wanted), in lowercase; elsewhere `word` itself, as it was asked for.
+/// Another language's base form is no word of this one's.
+pub fn queries(
+    word: &str,
+    local: Option<&Definition>,
+    languages: &[LangCode],
+) -> Vec<(LangCode, String)> {
+    let mut out: Vec<(LangCode, String)> = Vec::new();
+    for language in languages {
+        if out.iter().any(|(l, _)| l == language) {
+            continue;
+        }
+        let found = local
+            .into_iter()
+            .flat_map(Definition::sections)
+            .find(|s| s.language == *language);
+        let query = match found {
+            Some(section) => section.word.to_lowercase(),
+            None => word.to_string(),
+        };
+        out.push((language.clone(), query));
+    }
+    out
+}
+
 /// What `ask` answers for the first of `spellings` it finds. One it
 /// couldn't be asked for ends it: neither could it for the next.
 fn first_found(spellings: &[String], mut ask: impl FnMut(&str) -> Lookup) -> Lookup {
@@ -78,21 +106,37 @@ fn first_found(spellings: &[String], mut ask: impl FnMut(&str) -> Lookup) -> Loo
 /// their own are looked for in its extract, and Italian also in its pages,
 /// raced the same way. The other `languages` are only looked for in English
 /// Wiktionary, all at once, while those are.
-/// Each is asked for the word as `written` says it's spelt there, before
-/// the lowercase it's looked up in: they tell one case from the other.
-pub fn lookup(word: &str, written: Written, detail: Detail, languages: &[LangCode]) -> Lookup {
+/// Each language is asked for its own word in `queries` (see [`queries`]),
+/// in their order of preference, and for it as `written` says it's spelt
+/// there, before the lowercase it's looked up in: they tell one case from
+/// the other.
+pub fn lookup(queries: &[(LangCode, String)], written: Written, detail: Detail) -> Lookup {
     // None asked for is the first, as offline.
     let detail = Detail {
         senses: detail.senses.max(1),
         ..detail
     };
-    let others: Vec<LangCode> = languages
+    // Each language once, asked for the first word it's given.
+    let mut asks: Vec<(LangCode, &str)> = Vec::new();
+    for (language, word) in queries {
+        if !asks.iter().any(|(l, _)| l == language) {
+            asks.push((language.clone(), word.as_str()));
+        }
+    }
+    let languages: Vec<LangCode> = asks.iter().map(|(l, _)| l.clone()).collect();
+    // Those only English Wiktionary has, which one response holds for
+    // every language asked for the same word.
+    let mut others: Vec<(&str, Vec<LangCode>)> = Vec::new();
+    for (language, word) in asks
         .iter()
-        .filter(|l| *l != "en" && kaikki::edition(l).is_none())
-        .cloned()
-        .collect();
-    let has = |language: &str| languages.iter().any(|l| l == language);
-    let english = has("en").then(|| {
+        .filter(|(l, _)| *l != "en" && kaikki::edition(l).is_none())
+    {
+        match others.iter_mut().find(|(w, _)| w == word) {
+            Some((_, languages)) => languages.push(language.clone()),
+            None => others.push((word, vec![language.clone()])),
+        }
+    }
+    let english = asks.iter().find(|(l, _)| *l == "en").map(|&(_, word)| {
         let (s1, s2) = (
             spellings(word, written, "en"),
             spellings(word, written, "en"),
@@ -114,10 +158,10 @@ pub fn lookup(word: &str, written: Written, detail: Detail, languages: &[LangCod
             )
         })
     });
-    let own: Vec<_> = languages
+    let own: Vec<_> = asks
         .iter()
-        .filter_map(|l| kaikki::edition(l))
-        .map(|edition| {
+        .filter_map(|&(ref l, word)| Some((kaikki::edition(l)?, word)))
+        .map(|(edition, word)| {
             let (s1, s2) = (
                 spellings(word, written, edition.language),
                 spellings(word, written, edition.language),
@@ -141,7 +185,7 @@ pub fn lookup(word: &str, written: Written, detail: Detail, languages: &[LangCod
         })
         .collect();
     let mut results = Vec::new();
-    if !others.is_empty() {
+    for (word, others) in &others {
         let mut asked: Vec<String> = Vec::new();
         for spelling in others.iter().flat_map(|l| spellings(word, written, l)) {
             if !asked.contains(&spelling) {
@@ -149,17 +193,14 @@ pub fn lookup(word: &str, written: Written, detail: Detail, languages: &[LangCod
             }
         }
         results.push(first_found(&asked, |w| {
-            lookup_wiktionary(w, detail.senses, &others)
+            lookup_wiktionary(w, detail.senses, others)
         }));
     }
     for language in own.into_iter().chain(english) {
         results.push(language.join().unwrap_or(Lookup::NotFound));
     }
-    match together(results, languages) {
-        Lookup::Found(def) => Lookup::Found(detail.apply(Definition {
-            others: def.others.into_iter().map(|d| detail.apply(d)).collect(),
-            ..def
-        })),
+    match together(results, &languages) {
+        Lookup::Found(def) => Lookup::Found(detail.apply(def)),
         result => result,
     }
 }
@@ -777,6 +818,69 @@ mod tests {
             sources: Vec::new(),
             others: Vec::new(),
         })
+    }
+
+    fn section(language: &str, word: &str) -> Definition {
+        Definition {
+            language: language.into(),
+            ..match found(word) {
+                Lookup::Found(d) => d,
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    fn codes(languages: &[&str]) -> Vec<LangCode> {
+        languages.iter().map(|l| LangCode::new(*l)).collect()
+    }
+
+    fn pairs(queries: &[(LangCode, String)]) -> Vec<(&str, &str)> {
+        queries
+            .iter()
+            .map(|(l, w)| (l.as_str(), w.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn asks_each_language_for_its_own_word() {
+        // "case" is a form of Italian "casa", and an English word itself:
+        // English is asked for "case", not Italian's base form.
+        let mut local = section("it", "casa");
+        local.others = vec![section("en", "case")];
+        let asked = queries("case", Some(&local), &codes(&["it", "en"]));
+        assert_eq!(pairs(&asked), [("it", "casa"), ("en", "case")]);
+        // "ran" is a form of English "run", and no Italian word offline:
+        // Italian is asked for "ran" as it was looked up.
+        let local = section("en", "run");
+        let asked = queries("ran", Some(&local), &codes(&["en", "it"]));
+        assert_eq!(pairs(&asked), [("en", "run"), ("it", "ran")]);
+        // Nothing offline: every language is asked for the word itself.
+        let asked = queries("ran", None, &codes(&["en", "it"]));
+        assert_eq!(pairs(&asked), [("en", "ran"), ("it", "ran")]);
+        // In lowercase, as it's looked up; spelt as the dictionary has it
+        // by `Written`.
+        let local = section("de", "Haus");
+        let asked = queries("haus", Some(&local), &codes(&["de"]));
+        assert_eq!(pairs(&asked), [("de", "haus")]);
+        // A language's own spelling is still tried for its own word.
+        let in_dictionaries = [(LangCode::new("en"), "Case".to_string())];
+        let written = Written {
+            as_given: Some("case"),
+            in_dictionaries: &in_dictionaries,
+        };
+        assert_eq!(spellings("case", written, "en"), ["Case", "case"]);
+    }
+
+    #[test]
+    fn asks_each_language_once() {
+        let mut local = section("it", "casa");
+        local.others = vec![section("en", "case")];
+        let languages = codes(&["it", "en", "it", "en", "fr"]);
+        let asked = queries("case", Some(&local), &languages);
+        assert_eq!(
+            pairs(&asked),
+            [("it", "casa"), ("en", "case"), ("fr", "case")]
+        );
     }
 
     #[test]
