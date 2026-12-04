@@ -171,21 +171,34 @@ pub fn normalize(raw: &str) -> Result<String, NormalizeError> {
 /// What [`normalize`] makes of `raw`, in the case it's written in: names
 /// keep theirs ("Turin", "NASA"), for Wikipedia.
 pub fn as_written(raw: &str) -> Result<String, NormalizeError> {
-    // Web pages and word processors write the apostrophe curly.
-    let folded: String = raw
+    // Web pages and word processors write the apostrophe curly, and macOS
+    // and some PDFs write accents apart from their letters ("e\u{301}"),
+    // where the dictionary has them together ("é").
+    let folded: String = nfc(raw)
         .chars()
         .map(|c| match c {
             '\u{2018}' | '\u{2019}' | '\u{02BC}' => '\'',
             c => c,
         })
         .collect();
-    let trimmed = folded.trim_matches(|c: char| !c.is_alphanumeric());
-    // A leading apostrophe is part of some words ("'ndrangheta", "'tis"),
-    // unless it opens a quote that closes at the end.
-    let outer = folded.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'');
+    // An accent left apart (none composes with its letter) stays with the
+    // word it ends.
+    let trimmed = folded
+        .trim_start_matches(|c: char| !c.is_alphanumeric())
+        .trim_end_matches(|c: char| !c.is_alphanumeric() && !is_combining_mark(c));
+    // An apostrophe is part of some words at the start ("'ndrangheta",
+    // "'tis") and at the end ("po'", "dogs'"), unless the two quote the
+    // word ("'hello'").
+    let outer = folded
+        .trim_start_matches(|c: char| !c.is_alphanumeric() && c != '\'')
+        .trim_end_matches(|c: char| !c.is_alphanumeric() && !is_combining_mark(c) && c != '\'');
     let leading = outer
         .strip_prefix('\'')
-        .is_some_and(|rest| rest.starts_with(char::is_alphanumeric) && !rest.ends_with('\''));
+        .is_some_and(|rest| rest.starts_with(char::is_alphanumeric));
+    let trailing = outer
+        .strip_suffix('\'')
+        .is_some_and(|rest| rest.ends_with(|c: char| c.is_alphanumeric() || is_combining_mark(c)));
+    let quoted = leading && trailing;
     let words: Vec<&str> = trimmed.split_whitespace().collect();
     if words.is_empty() {
         return Err(NormalizeError::Empty);
@@ -194,7 +207,55 @@ pub fn as_written(raw: &str) -> Result<String, NormalizeError> {
         return Err(NormalizeError::TooLong);
     }
     let word = words.join(" ");
-    Ok(if leading { format!("'{word}") } else { word })
+    let open = if leading && !quoted { "'" } else { "" };
+    let close = if trailing && !quoted { "'" } else { "" };
+    Ok(format!("{open}{word}{close}"))
+}
+
+/// Whether `c` is an accent written apart from its letter, from the
+/// combining blocks the Latin, Greek and Cyrillic scripts use.
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036F}'
+            | '\u{0483}'..='\u{0489}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
+}
+
+/// `text` in Unicode's composed form (NFC), each accent with its letter as
+/// one character; as it is, should Windows fail to.
+fn nfc(text: &str) -> String {
+    use windows::Win32::Globalization::{NormalizationC, NormalizeString};
+
+    if text.is_ascii() {
+        return text.to_owned();
+    }
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    // SAFETY: `wide` is valid UTF-16, and the output is written only into
+    // `out`, within its length.
+    let mut len = unsafe { NormalizeString(NormalizationC, &wide, None) };
+    // The first length is an estimate, which may come up short.
+    for _ in 0..3 {
+        let Ok(size) = usize::try_from(len) else {
+            return text.to_owned();
+        };
+        if size == 0 {
+            return text.to_owned();
+        }
+        let mut out = vec![0u16; size];
+        // SAFETY: as above.
+        let written = unsafe { NormalizeString(NormalizationC, &wide, Some(&mut out)) };
+        if let Ok(n @ 1..) = usize::try_from(written) {
+            out.truncate(n);
+            return String::from_utf16_lossy(&out);
+        }
+        len = len.saturating_mul(2);
+    }
+    text.to_owned()
 }
 
 /// Fills what the offline entry lacks (pronunciation, parts of speech the
@@ -325,6 +386,9 @@ mod tests {
         assert_eq!(normalize("Don\u{2019}t").unwrap(), "don't");
         assert_eq!(normalize("'ndrangheta,").unwrap(), "'ndrangheta");
         assert_eq!(normalize("\u{2018}hello\u{2019}").unwrap(), "hello");
+        assert_eq!(normalize("'hello'").unwrap(), "hello");
+        assert_eq!(normalize("\"'hello',\"").unwrap(), "hello");
+        assert_eq!(normalize("'twas").unwrap(), "'twas");
         assert_eq!(normalize(" ... "), Err(NormalizeError::Empty));
         assert_eq!(
             as_written(" \u{201C}New  York,\u{201D}").unwrap(),
@@ -334,6 +398,40 @@ mod tests {
             normalize("this is a much longer sentence than a word"),
             Err(NormalizeError::TooLong)
         );
+    }
+
+    #[test]
+    fn composes_accents_written_apart() {
+        assert_eq!(normalize("cafe\u{0301}").unwrap(), "café");
+        assert_eq!(normalize("citta\u{0300}").unwrap(), "città");
+        assert_eq!(normalize("perche\u{0301},").unwrap(), "perché");
+        assert_eq!(as_written("Citta\u{0300}.").unwrap(), "Città");
+        assert_eq!(normalize("ve\u{0301}rite\u{0301}").unwrap(), "vérité");
+        assert_eq!(normalize("Sen\u{0303}or").unwrap(), "señor");
+        // Already composed, it's left as it is.
+        assert_eq!(normalize("città").unwrap(), "città");
+        // An accent no letter composes with stays at the end of the word.
+        assert_eq!(normalize("x\u{0301}").unwrap(), "x\u{0301}");
+        assert_eq!(normalize("\u{0301}"), Err(NormalizeError::Empty));
+    }
+
+    #[test]
+    fn keeps_trailing_apostrophes() {
+        assert_eq!(normalize("po'").unwrap(), "po'");
+        assert_eq!(normalize("un po'").unwrap(), "un po'");
+        assert_eq!(normalize("Un po\u{2019}.").unwrap(), "un po'");
+        assert_eq!(normalize("fa',").unwrap(), "fa'");
+        assert_eq!(normalize("\u{201C}mo'\u{201D}").unwrap(), "mo'");
+        assert_eq!(normalize("dogs'").unwrap(), "dogs'");
+        assert_eq!(as_written("Dogs' ").unwrap(), "Dogs'");
+        assert_eq!(normalize("perche\u{0301}'").unwrap(), "perché'");
+        // Quoting, the two go.
+        assert_eq!(normalize("'word'").unwrap(), "word");
+        assert_eq!(normalize("\u{2018}po\u{2019}").unwrap(), "po");
+        assert_eq!(normalize("'un po'").unwrap(), "un po");
+        // Alone, it's no word.
+        assert_eq!(normalize("'"), Err(NormalizeError::Empty));
+        assert_eq!(normalize("''"), Err(NormalizeError::Empty));
     }
 
     #[test]
