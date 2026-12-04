@@ -107,11 +107,14 @@ impl Theme {
         }
     }
 
-    /// The theme to draw on the accent in: the other one's colors, or a
-    /// contrast theme's for what's chosen.
+    /// The theme to draw on the accent in: white ink or black, whichever
+    /// stands out more on the accent itself, or a contrast theme's colors
+    /// for what's chosen.
     pub fn on_accent(&self) -> Theme {
+        let white = contrast_ratio(rgb(0xFF, 0xFF, 0xFF), self.accent);
+        let black = contrast_ratio(rgb(0x00, 0x00, 0x00), self.accent);
         Theme {
-            dark: !self.dark,
+            dark: white > black,
             contrast: self.contrast.map(|c| Contrast {
                 text: c.chosen_text,
                 ..c
@@ -147,7 +150,7 @@ impl Theme {
     /// The soft fill behind whatever is under the pointer.
     pub fn highlight(&self) -> Color {
         if let Some(c) = self.contrast {
-            return faded(c.text);
+            return c.see_through(c.text, FADED);
         }
         if self.dark {
             argb(0x17, 0xFF, 0xFF, 0xFF)
@@ -159,8 +162,13 @@ impl Theme {
     /// Behind selected text: the accent, or the contrast theme's color for
     /// what's chosen, faint enough to read the text through.
     pub fn selection(&self) -> Color {
-        let c = self.contrast.map_or(self.accent, |c| c.chosen);
-        Color { A: 0x66, ..c }
+        if let Some(c) = self.contrast {
+            return c.see_through(c.chosen, SELECTED);
+        }
+        Color {
+            A: SELECTED,
+            ..self.accent
+        }
     }
 
     /// Laid over the tint where something sits on the card: lighter in
@@ -310,7 +318,7 @@ impl Theme {
     /// The chosen one of a choice of options, raised out of the groove.
     pub fn raised(&self) -> Color {
         if let Some(c) = self.contrast {
-            return faded(c.text);
+            return c.see_through(c.text, FADED);
         }
         if self.dark {
             argb(0x1F, 0xFF, 0xFF, 0xFF)
@@ -395,7 +403,7 @@ impl Theme {
     /// The cap behind a key's name.
     pub fn key(&self) -> D2D1_COLOR_F {
         if let Some(c) = self.contrast {
-            return to_d2d(faded(c.text));
+            return to_d2d(c.see_through(c.text, FADED));
         }
         self.ink(if self.dark { 0.08 } else { 0.05 })
     }
@@ -430,9 +438,61 @@ impl Theme {
     }
 }
 
-/// `c` thinned, for a fill that shows what's on it.
-fn faded(c: Color) -> Color {
-    Color { A: 0x40, ..c }
+/// How opaque a contrast theme's text color is at most as a fill behind
+/// text: under what's pointed at, a chosen option or a key's name.
+const FADED: u8 = 0x40;
+/// How opaque the selection is at most.
+const SELECTED: u8 = 0x66;
+/// How opaque a contrast theme's fill stays at least, so it still shows.
+const FAINTEST: u8 = 0x1A;
+/// The contrast text keeps on a contrast theme's fills: WCAG's AAA.
+const TEXT_CONTRAST: f32 = 7.0;
+
+impl Contrast {
+    /// `fill`, at most `most` opaque and only as opaque as lets the text
+    /// keep its contrast on it, laid over the window's color.
+    fn see_through(&self, fill: Color, most: u8) -> Color {
+        let reads = |a: u8| {
+            let under = over(Color { A: a, ..fill }, self.back);
+            contrast_ratio(self.text, under) >= TEXT_CONTRAST
+        };
+        let a = (FAINTEST..=most).rev().find(|&a| reads(a));
+        Color {
+            A: a.unwrap_or(FAINTEST.min(most)),
+            ..fill
+        }
+    }
+}
+
+/// `top` laid over the solid `under`, as the compositor blends them.
+fn over(top: Color, under: Color) -> Color {
+    let a = top.A as f32 / 255.0;
+    let mix = |t: u8, u: u8| (t as f32 * a + u as f32 * (1.0 - a)).round() as u8;
+    rgb(
+        mix(top.R, under.R),
+        mix(top.G, under.G),
+        mix(top.B, under.B),
+    )
+}
+
+/// How bright `c` looks, from 0 for black to 1 for white, as WCAG has it.
+fn luminance(c: Color) -> f32 {
+    let linear = |v: u8| {
+        let v = v as f32 / 255.0;
+        if v <= 0.040_45 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(c.R) + 0.7152 * linear(c.G) + 0.0722 * linear(c.B)
+}
+
+/// How far apart `a` and `b` stand, from 1 for the same to 21 for black
+/// on white, as WCAG has it.
+fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
 pub fn rgb(r: u8, g: u8, b: u8) -> Color {
@@ -466,4 +526,132 @@ pub fn to_d2d(c: Color) -> D2D1_COLOR_F {
 fn read_personalize_dword(name: PCWSTR) -> Option<u32> {
     let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
     win::reg_dword(HKEY_CURRENT_USER, key, name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn theme(dark: bool, accent: Color) -> Theme {
+        Theme {
+            dark,
+            transparency: true,
+            accent,
+            contrast: None,
+        }
+    }
+
+    /// Windows' Dusk contrast theme: white text on a slate that's not
+    /// quite black, so a strong fill behind the text would wash it out.
+    fn dusk() -> Contrast {
+        Contrast {
+            back: rgb(0x2D, 0x32, 0x36),
+            text: rgb(0xFF, 0xFF, 0xFF),
+            link: rgb(0x70, 0xEB, 0xDE),
+            gray: rgb(0xA6, 0xA6, 0xA6),
+            chosen: rgb(0xA1, 0xBF, 0xDE),
+            chosen_text: rgb(0x21, 0x2D, 0x3B),
+        }
+    }
+
+    fn black_on_white() -> Contrast {
+        Contrast {
+            back: rgb(0xFF, 0xFF, 0xFF),
+            text: rgb(0x00, 0x00, 0x00),
+            link: rgb(0x00, 0x00, 0x9F),
+            gray: rgb(0x60, 0x00, 0x00),
+            chosen: rgb(0x37, 0x00, 0x6E),
+            chosen_text: rgb(0xFF, 0xFF, 0xFF),
+        }
+    }
+
+    fn contrast_theme(c: Contrast) -> Theme {
+        Theme {
+            dark: luminance(c.back) < 0.18,
+            transparency: false,
+            accent: c.chosen,
+            contrast: Some(c),
+        }
+    }
+
+    #[test]
+    fn contrast_ratio_spans_wcag_range() {
+        let (white, black) = (rgb(0xFF, 0xFF, 0xFF), rgb(0, 0, 0));
+        assert!((contrast_ratio(white, black) - 21.0).abs() < 0.01);
+        assert!((contrast_ratio(black, white) - 21.0).abs() < 0.01);
+        assert!((contrast_ratio(white, white) - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn default_accents_keep_their_ink() {
+        // Windows' own accents: dark blue in light mode, light blue in dark.
+        assert!(theme(false, rgb(0x00, 0x5F, 0xB8)).on_accent().dark);
+        assert!(!theme(true, rgb(0x99, 0xEB, 0xFF)).on_accent().dark);
+    }
+
+    #[test]
+    fn bright_accent_takes_black_ink_in_light_mode() {
+        for accent in [
+            rgb(0xFF, 0xE1, 0x00),
+            rgb(0x9A, 0xFF, 0x00),
+            rgb(0x00, 0xE5, 0xFF),
+        ] {
+            let ink = theme(false, accent).on_accent();
+            assert!(!ink.dark, "{accent:?}");
+        }
+    }
+
+    #[test]
+    fn dark_accent_takes_white_ink_in_dark_mode() {
+        for accent in [rgb(0x10, 0x1E, 0x5A), rgb(0x5A, 0x00, 0x2A)] {
+            let ink = theme(true, accent).on_accent();
+            assert!(ink.dark, "{accent:?}");
+        }
+    }
+
+    #[test]
+    fn on_accent_in_contrast_theme_writes_in_chosen_text() {
+        let c = dusk();
+        let ink = contrast_theme(c).on_accent();
+        assert_eq!(ink.contrast.map(|c| c.text), Some(c.chosen_text));
+    }
+
+    #[test]
+    fn contrast_fills_keep_text_readable() {
+        for c in [dusk(), black_on_white()] {
+            let t = contrast_theme(c);
+            let key = t.key();
+            let channel = |v: f32| (v * 255.0).round() as u8;
+            let key = argb(
+                channel(key.a),
+                channel(key.r),
+                channel(key.g),
+                channel(key.b),
+            );
+            for fill in [t.highlight(), t.raised(), key, t.selection()] {
+                assert!(fill.A >= FAINTEST, "{fill:?} doesn't show");
+                let under = over(fill, c.back);
+                let ratio = contrast_ratio(c.text, under);
+                assert!(ratio >= TEXT_CONTRAST, "{fill:?}: {ratio}");
+            }
+        }
+    }
+
+    #[test]
+    fn contrast_fills_stay_strong_where_text_allows() {
+        let t = contrast_theme(black_on_white());
+        assert_eq!(t.highlight().A, FADED);
+        assert_eq!(t.raised().A, FADED);
+        // Dusk's text would wash out under the full fill: it's thinned.
+        assert!(contrast_theme(dusk()).highlight().A < FADED);
+    }
+
+    #[test]
+    fn selection_outside_contrast_theme_is_unchanged() {
+        let accent = rgb(0x00, 0x5F, 0xB8);
+        assert_eq!(
+            theme(false, accent).selection(),
+            Color { A: 0x66, ..accent }
+        );
+    }
 }

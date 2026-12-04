@@ -98,7 +98,9 @@ impl Settings {
         };
         let (anim, chosen) = (&self.anim, self.chosen(choice));
         for (i, label) in view.choices[choice as usize].labels.iter().enumerate() {
-            let opacity = if i == chosen {
+            // A contrast theme keeps its text solid: the raised pill, ringed
+            // in the text's color, shows what's chosen.
+            let opacity = if i == chosen || self.theme.contrast.is_some() {
                 1.0
             } else if self.hovered == Some(Hit::Choice(choice, i)) {
                 0.85

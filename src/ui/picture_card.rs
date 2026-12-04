@@ -140,8 +140,11 @@ pub fn picture_pane(
     corners.SetSize(at.size())?;
     corners.SetCornerRadius(v2(radius, radius))?;
     pane.SetClip(&c.CreateGeometricClipWithGeometry(&corners)?)?;
-    // A shade darker or lighter than the picture, whatever it shows.
-    let edge = if t.dark {
+    // A shade darker or lighter than the picture, whatever it shows, or a
+    // contrast theme's solid line.
+    let edge = if t.contrast.is_some() {
+        t.border()
+    } else if t.dark {
         argb(0x24, 0xFF, 0xFF, 0xFF)
     } else {
         argb(0x24, 0x00, 0x00, 0x00)
@@ -233,8 +236,15 @@ pub fn heading(
     } else {
         (t.accent, Ink::Accent)
     };
-    let tint = argb(if t.dark { 0x33 } else { 0x24 }, hue.R, hue.G, hue.B);
-    rounded(c, r, &badge, face, px(BADGE_RADIUS), tint)?;
+    if let Some(hc) = t.contrast {
+        // A contrast theme's colors are solid: the symbol sits on the
+        // window's color, ringed in the text's.
+        rounded(c, r, &badge, face, px(BADGE_RADIUS), hc.back)?;
+        outline(c, r, &badge, face, px(BADGE_RADIUS), hc.text)?;
+    } else {
+        let tint = argb(if t.dark { 0x33 } else { 0x24 }, hue.R, hue.G, hue.B);
+        rounded(c, r, &badge, face, px(BADGE_RADIUS), tint)?;
+    }
     let symbol = Text::new(c, &badge)?;
     let shape = r.layout_line(glyph, Face::LargeButton, ink, BADGE)?;
     let size = symbol.show(r, &shape, s, t)?;
