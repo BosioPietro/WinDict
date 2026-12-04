@@ -56,6 +56,8 @@ use crate::win::{self, Window};
 pub use metrics::TIMER_DOTS;
 /// What the window's timer for taking away the faded-out view is.
 pub use metrics::TIMER_GONE;
+/// What the window's timer for following the card as it shrinks is.
+pub use metrics::TIMER_SETTLE;
 use metrics::*;
 use model::*;
 pub use model::{Change, Values};

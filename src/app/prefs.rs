@@ -67,7 +67,7 @@ impl App {
         self.sync_recording();
         // Recording had put the shortcuts aside.
         if recording {
-            self.register_hotkeys();
+            self.restore_hotkeys();
         }
         win::set_timer(self.hwnd, TIMER_SETTINGS_HIDE, HIDE_DONE_MS);
     }
@@ -93,7 +93,7 @@ impl App {
         let _ = settings.refresh(theme, values);
         self.sync_recording();
         if recording {
-            self.register_hotkeys();
+            self.restore_hotkeys();
         }
     }
 
@@ -126,7 +126,7 @@ impl App {
         RECORDING_IN.set(hwnd);
         if recording.is_some() {
             if self.keyboard_hook.is_none() {
-                self.keyboard_hook = win::Hook::low_level(WH_KEYBOARD_LL, Some(keyboard_hook));
+                self.keyboard_hook = KeyboardHook::install();
             }
         } else if SWALLOWED.get() == [0; 4] {
             self.keyboard_hook = None;
@@ -160,7 +160,7 @@ impl App {
             // No shortcut may fire as it's pressed to be kept, the one being
             // replaced or the other.
             Change::RecordingStarted => return self.unregister_hotkeys(),
-            Change::RecordingStopped => return self.register_hotkeys(),
+            Change::RecordingStopped => return self.restore_hotkeys(),
             Change::Hotkey(shortcut, hotkey) => {
                 let other = SHORTCUTS.into_iter().find(|&s| s != shortcut);
                 let clash = other.filter(|&o| same_keys(self.config.hotkey(o), &hotkey));
@@ -171,7 +171,8 @@ impl App {
                 };
                 if let Err(unbound) = bound {
                     *self.config.hotkey_mut(shortcut) = previous;
-                    self.register_hotkeys();
+                    // The settings window says why, by the shortcut.
+                    self.restore_hotkeys();
                     let why = match &unbound {
                         Unbound::Taken => tr().shortcut_taken,
                         Unbound::Clash => tr().shortcut_clash,
@@ -185,7 +186,7 @@ impl App {
                 }
                 // The other one was put aside while this was recorded.
                 if let Some(other) = other {
-                    self.register_hotkey(other);
+                    let _ = self.bind_hotkey(other);
                 }
             }
             Change::Theme(mode) => {

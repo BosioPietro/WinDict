@@ -74,6 +74,51 @@ fn key_bit(vk: u16) -> (usize, u64) {
     ((vk as usize / 64) % 4, 1u64 << (vk % 64))
 }
 
+/// Whether `vk` is in `keys`.
+fn is_kept(keys: &[u64; 4], vk: u16) -> bool {
+    let (slot, bit) = key_bit(vk);
+    keys[slot] & bit != 0
+}
+
+/// Puts `vk` in `keys` as it goes `down`, and takes it out as it comes up.
+fn keep(keys: &mut [u64; 4], vk: u16, down: bool) {
+    let (slot, bit) = key_bit(vk);
+    if down {
+        keys[slot] |= bit;
+    } else {
+        keys[slot] &= !bit;
+    }
+}
+
+/// The keyboard hook, in while a shortcut is recorded and until the keys it
+/// kept from Windows are up. Which those are is known only while it's in: a
+/// key let go of while it's out (the settings window gone with a key held,
+/// or the secure desktop taking the release) would stay down for good,
+/// keeping the hook in and its modifier held in every shortcut recorded
+/// after. So the set starts empty with it, and is emptied as it goes.
+pub(super) struct KeyboardHook<H = win::Hook> {
+    _hook: H,
+}
+
+impl KeyboardHook {
+    pub(super) fn install() -> Option<Self> {
+        win::Hook::low_level(WH_KEYBOARD_LL, Some(keyboard_hook)).map(KeyboardHook::new)
+    }
+}
+
+impl<H> KeyboardHook<H> {
+    fn new(hook: H) -> Self {
+        SWALLOWED.set([0; 4]);
+        KeyboardHook { _hook: hook }
+    }
+}
+
+impl<H> Drop for KeyboardHook<H> {
+    fn drop(&mut self) {
+        SWALLOWED.set([0; 4]);
+    }
+}
+
 /// Ctrl held, in a mouse message's wparam.
 const MK_CONTROL: u32 = 0x0008;
 
@@ -491,8 +536,7 @@ pub(super) unsafe extern "system" fn settings_proc(
             }
             LRESULT(0)
         }
-        // The dots after "Waiting for Windows" take a step, or the card has
-        // shrunk: the window follows.
+        // The dots after "Waiting for Windows" take a step.
         WM_TIMER if wparam.0 == crate::settings::TIMER_DOTS => {
             with_app(|app| app.in_settings(|s| s.step_dots().map(|_| None)));
             LRESULT(0)
@@ -506,7 +550,8 @@ pub(super) unsafe extern "system" fn settings_proc(
             });
             LRESULT(0)
         }
-        WM_TIMER => {
+        // The card has shrunk: the window follows.
+        WM_TIMER if wparam.0 == crate::settings::TIMER_SETTLE => {
             with_app(|app| app.in_settings(|s| s.settle().map(|_| None)));
             LRESULT(0)
         }
@@ -701,16 +746,11 @@ pub(super) unsafe extern "system" fn keyboard_hook(
     let target = RECORDING_IN.get();
     let recording = !target.is_invalid() && unsafe { GetForegroundWindow() } == target;
     let mut swallowed = SWALLOWED.get();
-    let (slot, bit) = key_bit(vk);
-    let kept = swallowed[slot] & bit != 0;
+    let kept = is_kept(&swallowed, vk);
     if !recording && !kept {
         return next();
     }
-    if down {
-        swallowed[slot] |= bit;
-    } else {
-        swallowed[slot] &= !bit;
-    }
+    keep(&mut swallowed, vk, down);
     SWALLOWED.set(swallowed);
     if recording {
         let modifiers = held_after(&swallowed, vk, down);
@@ -735,8 +775,7 @@ fn held_after(swallowed: &[u64; 4], vk: u16, down: bool) -> HOT_KEY_MODIFIERS {
         if key.0 == vk {
             return down;
         }
-        let (slot, bit) = key_bit(key.0);
-        swallowed[slot] & bit != 0 || unsafe { GetAsyncKeyState(key.0 as i32) } < 0
+        is_kept(swallowed, key.0) || unsafe { GetAsyncKeyState(key.0 as i32) } < 0
     };
     let mut modifiers = HOT_KEY_MODIFIERS(0);
     for (keys, modifier) in [
@@ -774,4 +813,65 @@ pub(super) unsafe extern "system" fn focus_hook(
         return;
     }
     post(WM_APP_DISMISS, WPARAM(0), LPARAM(0));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_bit_spreads_keys_over_the_words() {
+        assert_eq!(key_bit(0), (0, 1));
+        assert_eq!(key_bit(63), (0, 1 << 63));
+        assert_eq!(key_bit(64), (1, 1));
+        assert_eq!(key_bit(VK_LCONTROL.0), (2, 1 << (0xA2 - 128)));
+        assert_eq!(key_bit(255), (3, 1 << 63));
+        // Past 255, which no virtual key is, it wraps rather than panics.
+        assert_eq!(key_bit(256), (0, 1));
+    }
+
+    #[test]
+    fn keys_are_kept_while_down() {
+        let mut keys = [0; 4];
+        keep(&mut keys, VK_LWIN.0, true);
+        keep(&mut keys, u16::from(b'D'), true);
+        assert!(is_kept(&keys, VK_LWIN.0));
+        assert!(is_kept(&keys, u16::from(b'D')));
+        assert!(!is_kept(&keys, VK_RWIN.0));
+        // A repeat changes nothing.
+        keep(&mut keys, VK_LWIN.0, true);
+        keep(&mut keys, u16::from(b'D'), false);
+        assert!(is_kept(&keys, VK_LWIN.0));
+        assert!(!is_kept(&keys, u16::from(b'D')));
+        keep(&mut keys, VK_LWIN.0, false);
+        assert_eq!(keys, [0; 4]);
+        // A key that comes up without having been kept stays out.
+        keep(&mut keys, VK_LSHIFT.0, false);
+        assert_eq!(keys, [0; 4]);
+    }
+
+    #[test]
+    fn held_after_counts_a_kept_modifier() {
+        let mut keys = [0; 4];
+        keep(&mut keys, VK_RCONTROL.0, true);
+        // Kept from Windows, so it can only be known from the set.
+        assert_ne!(
+            held_after(&keys, u16::from(b'K'), true).0 & MOD_CONTROL.0,
+            0
+        );
+    }
+
+    #[test]
+    fn the_hook_forgets_the_keys_it_kept() {
+        // One left down by a hook that has since gone.
+        let mut stale = [0; 4];
+        keep(&mut stale, VK_LMENU.0, true);
+        SWALLOWED.set(stale);
+        let hook = KeyboardHook::new(());
+        assert_eq!(SWALLOWED.get(), [0; 4]);
+        // Released while it's out, the key's never seen coming up.
+        SWALLOWED.set(stale);
+        drop(hook);
+        assert_eq!(SWALLOWED.get(), [0; 4]);
+    }
 }

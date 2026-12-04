@@ -71,8 +71,8 @@ use crate::win::{self, Window};
 use edit::{Input, LineEdit, Motion};
 use picking::Picking;
 use procs::{
-    focus_hook, intro_proc, keyboard_hook, main_proc, menu_proc, mouse_hook, popup_proc,
-    settings_proc,
+    focus_hook, intro_proc, main_proc, menu_proc, mouse_hook, popup_proc, settings_proc,
+    KeyboardHook,
 };
 use recent::Recent;
 use state::{
@@ -440,7 +440,7 @@ pub struct App {
     mouse_hook: Option<win::Hook>,
     focus_hook: Option<win::EventHook>,
     /// Catches keys before Windows does, while a shortcut is recorded.
-    keyboard_hook: Option<win::Hook>,
+    keyboard_hook: Option<KeyboardHook>,
 }
 
 /// Hands `task`, from the Jump List, to the WinDict running already.
@@ -796,6 +796,15 @@ impl App {
     fn register_hotkeys(&mut self) {
         for shortcut in SHORTCUTS {
             self.register_hotkey(shortcut);
+        }
+    }
+
+    /// Takes back the shortcuts recording had put aside. Each was bound, or
+    /// said not to be, as it was set: saying so again for one nobody has
+    /// changed would only be noise.
+    fn restore_hotkeys(&mut self) {
+        for shortcut in SHORTCUTS {
+            let _ = self.bind_hotkey(shortcut);
         }
     }
 
@@ -1219,6 +1228,7 @@ impl App {
                 if let Some(mut s) = self.settings.take() {
                     s.finish_hide();
                 }
+                // Whatever keys it still kept are forgotten with it.
                 self.keyboard_hook = None;
                 trim_working_set();
             }
