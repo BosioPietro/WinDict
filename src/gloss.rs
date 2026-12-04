@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use crate::dictionary::{same_word, Detail};
+use crate::dictionary::same_word;
 use crate::lang::LangCode;
 use crate::{offline, translate};
 
@@ -115,7 +115,7 @@ pub fn with_dictionaries(
     let dictionaries = offline::active();
     let base = |language: &str, word: &str| {
         let dictionary = dictionaries.iter().find(|d| *d.language() == language)?;
-        Some(dictionary.lookup(word, Detail::BRIEF)?.word)
+        dictionary.lemma_of(word)
     };
     gloss(text, language, preferred, &base)
 }

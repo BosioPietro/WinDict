@@ -3,6 +3,9 @@
 //! translations the entries and the reverse blocks hold (see
 //! `tools/wdict.py` for the layout).
 
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
 use crate::dictionary::{same_word, Definition, Detail, Meaning, Sense, MAX_ANTONYMS};
 use crate::i18n::{fill, tr};
 
@@ -22,6 +25,37 @@ const MAX_BLOCK: usize = 1 << 20;
 /// with no end mustn't have every step of a search read the rest of it.
 const MAX_KEY: usize = 1024;
 
+/// How many inflated blocks a `Dict` keeps while it's in use: enough for
+/// the synsets of one word's senses, or the entries of a few words of a
+/// text, and only a few tens of KB at most.
+const CACHED_BLOCKS: usize = 16;
+
+/// The blocks a `Dict` inflated last, by where they are in the file
+/// (offset, length), the latest used first. It goes with the `Dict`, so a
+/// dictionary that's idle keeps none.
+#[derive(Default)]
+struct Blocks(Mutex<VecDeque<(BlockAt, Arc<str>)>>);
+
+/// Where a block is in the file: its offset and length.
+type BlockAt = (usize, usize);
+
+impl Blocks {
+    /// The block at `at`, inflated now by `inflate` unless it's kept.
+    fn get(&self, at: BlockAt, inflate: impl FnOnce() -> Option<String>) -> Option<Arc<str>> {
+        let mut blocks = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = blocks.iter().position(|(key, _)| *key == at) {
+            let block = blocks.remove(i)?;
+            let text = block.1.clone();
+            blocks.push_front(block);
+            return Some(text);
+        }
+        let text: Arc<str> = inflate()?.into();
+        blocks.truncate(CACHED_BLOCKS - 1);
+        blocks.push_front((at, text.clone()));
+        Some(text)
+    }
+}
+
 /// A table of blocks: where each one's row is in the header, and how many
 /// there are. Entry and reverse rows are 12 bytes (the block's first key,
 /// its data and its length), synset rows 8 (no key).
@@ -40,6 +74,7 @@ pub(super) struct Dict<'a> {
     /// 4 file.
     reverse: Table,
     synsets_per_block: usize,
+    blocks: Blocks,
 }
 
 #[derive(Default)]
@@ -105,6 +140,7 @@ impl<'a> Dict<'a> {
             synsets,
             reverse,
             synsets_per_block: u32_at(16).max(1),
+            blocks: Blocks::default(),
         })
     }
 
@@ -130,10 +166,23 @@ impl<'a> Dict<'a> {
             .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
     }
 
-    fn inflate(&self, offset: usize, len: usize) -> Option<String> {
+    /// The block of `len` bytes at `offset`, inflated, or as it was the
+    /// last few times.
+    fn inflate(&self, offset: usize, len: usize) -> Option<Arc<str>> {
+        self.blocks
+            .get((offset, len), || self.inflate_uncached(offset, len))
+    }
+
+    fn inflate_uncached(&self, offset: usize, len: usize) -> Option<String> {
         let packed = self.data.get(offset..offset.checked_add(len)?)?;
         let raw = miniz_oxide::inflate::decompress_to_vec_with_limit(packed, MAX_BLOCK).ok()?;
         String::from_utf8(raw).ok()
+    }
+
+    /// Where `block` of `table`, a keyed one, is in the file.
+    fn keyed_at(&self, table: Table, block: usize) -> (usize, usize) {
+        let row = table.start + table.row * block;
+        (self.u32(row + 4), self.u32(row + 8))
     }
 
     /// The first key of `block` in `table`, whose rows start with where it is.
@@ -159,13 +208,16 @@ impl<'a> Dict<'a> {
     }
 
     /// The records of `block` in `table`, a keyed one, inflated.
-    fn keyed_block(&self, table: Table, block: usize) -> Option<String> {
-        let row = table.start + table.row * block;
-        self.inflate(self.u32(row + 4), self.u32(row + 8))
+    fn keyed_block(&self, table: Table, block: usize) -> Option<Arc<str>> {
+        let (offset, len) = self.keyed_at(table, block);
+        self.inflate(offset, len)
     }
 
+    /// The records of entry `block`, inflated, for reading every block in
+    /// turn: not kept, as none is read again.
     pub(super) fn entry_block(&self, block: usize) -> Option<String> {
-        self.keyed_block(self.entries, block)
+        let (offset, len) = self.keyed_at(self.entries, block);
+        self.inflate_uncached(offset, len)
     }
 
     /// The record with `key` in `table`, as stored: the key, then one line
@@ -335,31 +387,34 @@ impl Dict<'_> {
     /// The entry `word` is looked up as: its own, the base form's when it's
     /// an inflected form ("ran", "walked"), or the accented word's when it
     /// was typed without its accents ("arleng"); under the key it's stored
-    /// by, and with a note on what was followed, if anything was.
-    fn lookup_entry(&self, word: &str) -> Option<(String, Entry, Option<String>)> {
+    /// by, and with how it was found. Only entries are read, no synsets.
+    fn lookup_entry(&self, word: &str) -> Option<(String, Entry, Found)> {
         for candidate in spellings(word) {
             let Some(entry) = self.entry(&candidate) else {
                 continue;
             };
             if !entry.senses.is_empty() {
-                let note = entry
-                    .redirects
-                    .first()
-                    .map(|b| fill(tr().also_form_of, &[("word", b)]));
-                return Some((candidate, entry, note));
+                return Some((candidate, entry, Found::Itself));
             }
             // An inflected form ("ran", "walked"): show its base.
             if let Some((base, base_entry)) = self.base(&entry) {
-                let note = fill(tr().base_form_of, &[("word", &word)]);
-                return Some((base.to_string(), base_entry, Some(note)));
+                return Some((base.to_string(), base_entry, Found::Base));
             }
             for spelling in &entry.spellings {
                 if let Some(written) = self.defined(spelling) {
-                    return Some((spelling.clone(), written, None));
+                    return Some((spelling.clone(), written, Found::Spelling));
                 }
             }
         }
         None
+    }
+
+    /// The word `word` is looked up as, as the dictionary writes it,
+    /// without reading what it means: "geese" → "goose", "arleng" →
+    /// "arlêng", "Paris" for "paris".
+    pub(super) fn lemma_of(&self, word: &str) -> Option<String> {
+        let (key, entry, _) = self.lookup_entry(word)?;
+        Some(entry.display.unwrap_or(key))
     }
 
     pub(super) fn lookup(
@@ -368,7 +423,15 @@ impl Dict<'_> {
         detail: Detail,
         source: &'static str,
     ) -> Option<Definition> {
-        let (key, entry, note) = self.lookup_entry(word)?;
+        let (key, entry, found) = self.lookup_entry(word)?;
+        let note = match found {
+            Found::Itself => entry
+                .redirects
+                .first()
+                .map(|b| fill(tr().also_form_of, &[("word", b)])),
+            Found::Base => Some(fill(tr().base_form_of, &[("word", &word)])),
+            Found::Spelling => None,
+        };
         self.build(&key, &entry, note, detail, source)
     }
 
@@ -445,6 +508,14 @@ impl Dict<'_> {
             others: Vec::new(),
         })
     }
+}
+
+/// How a word was found: as itself, as a form of its base, or as the
+/// accented word it was typed without its accents.
+enum Found {
+    Itself,
+    Base,
+    Spelling,
 }
 
 /// The word as selected, plus common spelling variants of compounds.
@@ -647,5 +718,90 @@ pub(super) mod tests {
         assert_eq!(dict.reverse("en", "cat").unwrap(), ["gatto"]);
         assert_eq!(dict.reverse("de", "cat"), None);
         assert_eq!(dict.reverse("en", "dog"), None);
+    }
+
+    #[test]
+    fn keeps_the_blocks_it_used_last() {
+        let blocks = Blocks::default();
+        let inflations = std::cell::Cell::new(0);
+        let get = |at: usize| {
+            blocks.get((at, 1), || {
+                inflations.set(inflations.get() + 1);
+                Some(format!("block {at}"))
+            })
+        };
+        let first = get(0).unwrap();
+        assert_eq!(&*first, "block 0");
+        assert!(Arc::ptr_eq(&first, &get(0).unwrap()));
+        assert_eq!(inflations.get(), 1);
+        // The least used lately is dropped to make room.
+        for at in 1..CACHED_BLOCKS {
+            get(at);
+        }
+        get(0);
+        get(CACHED_BLOCKS);
+        assert_eq!(inflations.get(), CACHED_BLOCKS + 1);
+        get(0);
+        assert_eq!(inflations.get(), CACHED_BLOCKS + 1);
+        get(1);
+        assert_eq!(inflations.get(), CACHED_BLOCKS + 2);
+        assert!(blocks.0.lock().unwrap().len() <= CACHED_BLOCKS);
+        // What can't be inflated isn't kept.
+        assert!(blocks.get((99, 1), || None).is_none());
+        assert_eq!(&*get(0).unwrap(), "block 0");
+    }
+
+    #[test]
+    fn reads_each_block_once_while_in_use() {
+        let data = file(
+            "language=it\nname=Test",
+            &[
+                ("casa", "Pn0 1\nTen house"),
+                ("case", "Rcasa"),
+                ("chiesa", "Pn1"),
+                ("cittá", "Pn0"),
+                ("citta", "Scittá"),
+            ],
+            &["casa\n\nedificio", "casa|dimora\n\nabitazione"],
+            &[],
+        );
+        let dict = Dict::open(&data).unwrap();
+        let entries = dict.keyed_block(dict.entries, 0).unwrap();
+        assert!(Arc::ptr_eq(
+            &entries,
+            &dict.keyed_block(dict.entries, 0).unwrap()
+        ));
+        let detail = Detail {
+            senses: 4,
+            synonyms: 6,
+            examples: true,
+        };
+        let casa = dict.lookup("casa", detail, "Test").unwrap();
+        assert_eq!(casa.meanings[0].senses.len(), 2);
+        assert_eq!(casa.meanings[0].synonyms, ["dimora"]);
+        // Both synsets came from one block, inflated once and kept.
+        assert_eq!(dict.blocks.0.lock().unwrap().len(), 2);
+        // The word a form or a spelling is looked up as, from entries alone.
+        assert_eq!(dict.lemma_of("case").as_deref(), Some("casa"));
+        assert_eq!(dict.lemma_of("casa").as_deref(), Some("casa"));
+        assert_eq!(dict.lemma_of("citta").as_deref(), Some("cittá"));
+        assert_eq!(dict.lemma_of("cane"), None);
+    }
+
+    #[test]
+    fn looks_up_lemmas_without_synsets() {
+        // A synset block that can't be inflated: lookups fail, lemmas don't.
+        let mut data = file(
+            "language=it\nname=Test",
+            &[("casa", "Pn0\nWCasa"), ("case", "Rcasa")],
+            &["casa\n\nedificio"],
+            &[],
+        );
+        let length = HEADER_V5 + 12 + 4;
+        data[length..length + 4].copy_from_slice(&0u32.to_le_bytes());
+        let dict = Dict::open(&data).unwrap();
+        let detail = Detail::BRIEF;
+        assert!(dict.lookup("case", detail, "Test").is_none());
+        assert_eq!(dict.lemma_of("case").as_deref(), Some("Casa"));
     }
 }

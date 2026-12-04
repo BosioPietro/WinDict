@@ -303,6 +303,12 @@ impl Dictionary {
         }))
     }
 
+    /// The word `word` would be looked up as ("geese" → "goose"), without
+    /// reading what it means.
+    pub fn lemma_of(&self, word: &str) -> Option<String> {
+        self.dict()?.lemma_of(word)
+    }
+
     /// `word` in the language with code `to`, best first, when this is the
     /// dictionary of the language with code `from`; or, when it's that of
     /// `to`, the words of its language `word`, in `from`, translates to.
@@ -541,6 +547,23 @@ mod tests {
         let stopped = find("stopped");
         assert_eq!(stopped.word, "stopped");
         assert!(stopped.note.unwrap().contains("stop"));
+    }
+
+    #[test]
+    fn finds_the_word_looked_up_as() {
+        let english = english();
+        for word in [
+            "ran",
+            "geese",
+            "walked",
+            "ice creams",
+            "paris",
+            "arleng",
+            "dog",
+        ] {
+            assert_eq!(english.lemma_of(word), Some(find(word).word), "{word}");
+        }
+        assert_eq!(english.lemma_of("qwzxv"), None);
     }
 
     #[test]
