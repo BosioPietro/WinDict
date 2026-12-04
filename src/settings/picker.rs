@@ -115,7 +115,10 @@ impl Settings {
                 w: (INTERFACE_W * self.scale).round(),
                 h: (self.layout_interface()?.0.height * self.scale).ceil(),
             },
-            Select::Translate(_) => view.translate_at,
+            // Moved down by the folds open above it.
+            Select::Translate(_) => view
+                .place(view.translate_at, None, &self.open)
+                .unwrap_or(view.translate_at),
         };
         if self.picking.is_some() {
             self.scroll_into_view(rect)?;

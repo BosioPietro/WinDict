@@ -251,20 +251,17 @@ impl View {
     /// `open` says, or nothing if it's in the list of `folded` and that's
     /// shut. What's in a list is where it is with that list open.
     fn place(&self, rect: Rect, folded: Option<Fold>, open: &Open) -> Option<Rect> {
-        let mut y = rect.y;
-        for ((fold, view), &open) in FOLDS.iter().zip(&self.folds).zip(open) {
-            let listed = folded == Some(*fold);
-            if listed && !open {
-                return None;
-            }
-            if !listed && open && rect.y >= view.list_y {
-                y += view.list_h;
-            }
-        }
-        if rect.y >= self.slack_y {
-            y -= self.slack;
-        }
+        let lists = self.folds.iter().map(|view| (view.list_y, view.list_h));
+        let y = placed_y(rect.y, folded, lists, open, self.slack_y, self.slack)?;
         Some(Rect { y, ..rect })
+    }
+
+    /// Where the point `at`, in the scroller with every list shut and in
+    /// none of them, is with them as `open` says.
+    fn place_point(&self, at: Vector3, open: &Open) -> Vector3 {
+        let lists = self.folds.iter().map(|view| (view.list_y, view.list_h));
+        let y = placed_y(at.Y, None, lists, open, self.slack_y, self.slack).unwrap_or(at.Y);
+        Vector3 { Y: y, ..at }
     }
 
     /// Where things can be clicked, with the lists as `open` says.
@@ -280,6 +277,34 @@ impl View {
             Some((stop, self.place(rect, stop.folded(), open)?, radius))
         })
     }
+}
+
+/// Where `y`, in the scroller with every list shut, is with them as `open`
+/// says, given where each fold's list starts and how tall it is, in the
+/// order of [`FOLDS`]; or nothing if it's in the list of `folded` and that's
+/// shut. From `slack_y` down, everything also moves up by `slack`.
+fn placed_y(
+    y: f32,
+    folded: Option<Fold>,
+    lists: impl Iterator<Item = (f32, f32)>,
+    open: &Open,
+    slack_y: f32,
+    slack: f32,
+) -> Option<f32> {
+    let mut placed = y;
+    for ((fold, (list_y, list_h)), &open) in FOLDS.iter().zip(lists).zip(open) {
+        let listed = folded == Some(*fold);
+        if listed && !open {
+            return None;
+        }
+        if !listed && open && y >= list_y {
+            placed += list_h;
+        }
+    }
+    if y >= slack_y {
+        placed -= slack;
+    }
+    Some(placed)
 }
 
 /// The default languages' boxes in the view, and where they sit.
@@ -1228,8 +1253,10 @@ impl Settings {
             return None;
         }
         let at = match self.picking.as_ref().map(|p| p.on) {
+            // Over the groups, above every fold, so it never moves.
             Some(Select::Interface) => view.interface.at,
-            _ => view.boxes.at + view.boxes.group_at,
+            // In a group that moves down as the folds above it open.
+            _ => view.place_point(view.boxes.at + view.boxes.group_at, &self.open),
         };
         Some((x - at.X, y - view.header_h + self.scroller.at - at.Y))
     }
@@ -1294,6 +1321,30 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placing_moves_below_open_lists() {
+        // The shortcuts' list at 100 (120 tall), the languages' at 300
+        // (360 tall), and the default languages' row ending at 500, 40 too
+        // tall.
+        let place = |y, folded, open: Open| {
+            let lists = [(100.0, 120.0), (300.0, 360.0)].into_iter();
+            placed_y(y, folded, lists, &open, 500.0, 40.0)
+        };
+        let both = [true; FOLDS.len()];
+        // Above every list, nothing moves.
+        assert_eq!(place(50.0, None, both), Some(50.0));
+        // Below both, it moves down by each list that's open.
+        assert_eq!(place(400.0, None, [false, false]), Some(400.0));
+        assert_eq!(place(400.0, None, [true, false]), Some(520.0));
+        assert_eq!(place(400.0, None, [false, true]), Some(760.0));
+        assert_eq!(place(400.0, None, both), Some(880.0));
+        // Below the row with slack, it also moves up.
+        assert_eq!(place(600.0, None, both), Some(1040.0));
+        // In a list: hidden while shut, moved only by the lists above it.
+        assert_eq!(place(320.0, Some(Fold::Languages), [true, false]), None);
+        assert_eq!(place(320.0, Some(Fold::Languages), both), Some(440.0));
+    }
 
     #[test]
     fn folds_come_last() {
