@@ -29,10 +29,12 @@ $ErrorActionPreference = 'Stop'
 # Any app of the user can start the task: modules come only from the
 # system's folders, not ones the user can write to. Those come from
 # Windows, not from environment variables, which the user can change.
+# Only .NET until then: a cmdlet such as Join-Path would load its module
+# from the folders the user set.
 $System = [Environment]::SystemDirectory
 $env:PSModulePath = @(
-    Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'WindowsPowerShell\Modules'
-    Join-Path $System 'WindowsPowerShell\v1.0\Modules'
+    [IO.Path]::Combine([Environment]::GetFolderPath('ProgramFiles'), 'WindowsPowerShell\Modules')
+    [IO.Path]::Combine($System, 'WindowsPowerShell\v1.0\Modules')
 ) -join ';'
 $Explorer = Join-Path ([Environment]::GetFolderPath('Windows')) 'explorer.exe'
 $Task = 'WinDict Update'

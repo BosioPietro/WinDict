@@ -138,12 +138,16 @@ var
 begin
   Dir := ExpandConstant('{app}\');
   StringChangeEx(Dir, '''', '''''', True);
-  { The command exits with 0 when it stopped something, 1 when nothing ran. }
+  { The command exits with 0 when it stopped something, 1 when nothing ran.
+    It runs elevated, so it uses only .NET and PowerShell's built-in
+    cmdlets: one like Get-Process would load its module from the folders
+    in PSModulePath, which the user can change. }
   Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-    '-NoProfile -NonInteractive -Command "$p = Get-Process -Name WinDict, ' +
-      'WinDict-uiaccess -ErrorAction SilentlyContinue | Where-Object { $_.Path ' +
-      '-and $_.Path.StartsWith(''' + Dir + ''', ''OrdinalIgnoreCase'') }; ' +
-      '$p | Stop-Process -Force; if ($p) { exit 0 } else { exit 1 }"',
+    '-NoProfile -NonInteractive -Command "$p = @(''WinDict'', ''WinDict-uiaccess'' | ' +
+      'ForEach-Object { [Diagnostics.Process]::GetProcessesByName($_) } | ' +
+      'Where-Object { $_.Path -and $_.Path.StartsWith(''' + Dir + ''', ' +
+      '''OrdinalIgnoreCase'') }); $p | ForEach-Object { try { $_.Kill(); ' +
+      '[void]$_.WaitForExit(5000) } catch {} }; if ($p) { exit 0 } else { exit 1 }"',
     '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
   if Result then
     Sleep(300);
