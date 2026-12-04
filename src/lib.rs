@@ -81,6 +81,9 @@ mod win;
 use windows::core::w;
 use windows::System::DispatcherQueueController;
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+use windows::Win32::System::LibraryLoader::{
+    SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::System::WinRT::*;
 use windows::Win32::UI::HiDpi::{
@@ -91,6 +94,7 @@ use windows::UI::Composition::Compositor;
 
 /// Runs WinDict until it's quit from the tray, unless it's running already.
 pub fn run() -> windows::core::Result<()> {
+    harden_dll_search();
     // Started from the Jump List.
     let task = jumplist::from_args();
     // With UI access on, the installed WinDict.exe runs the build that has
@@ -122,6 +126,7 @@ pub fn run() -> windows::core::Result<()> {
 /// Given switches, as WinGet and "Update app" give it, it runs the
 /// installer with them instead, without a window, and exits with its code.
 pub fn setup(installer: &'static [u8]) -> windows::core::Result<()> {
+    harden_dll_search();
     let switches: Vec<_> = std::env::args_os().skip(1).collect();
     if !switches.is_empty() {
         std::process::exit(setup::quietly(installer, &switches));
@@ -133,7 +138,19 @@ pub fn setup(installer: &'static [u8]) -> windows::core::Result<()> {
 /// Runs `wd`, a command given on the command line, until it has printed
 /// its answer; see `cli`.
 pub fn wd() -> std::process::ExitCode {
+    harden_dll_search();
     cli::run()
+}
+
+/// Makes the DLLs loaded from now on, by `LoadLibrary`, delay loads, COM,
+/// WinRT or the shell, come only from System32, never from the folder
+/// WinDict runs from, such as Downloads, where anything could be put
+/// beside it. `/DEPENDENTLOADFLAG` (build.rs) does it for the DLLs it's
+/// linked to, loaded before this runs.
+fn harden_dll_search() {
+    unsafe {
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
 }
 
 /// Makes this thread the UI thread: aware of each monitor's scale, and

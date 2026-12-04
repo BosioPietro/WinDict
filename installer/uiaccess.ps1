@@ -94,6 +94,17 @@ function Remove-WinDictCertificates {
     Get-ChildItem Cert:\LocalMachine\Root, Cert:\LocalMachine\TrustedPublisher |
         Where-Object Subject -eq $Subject |
         Remove-Item
+    # A signing certificate left with its key by a run cut short, before it
+    # could delete it: the key goes with it.
+    Get-ChildItem Cert:\LocalMachine\My |
+        Where-Object Subject -eq $Subject |
+        ForEach-Object { Remove-Item "Cert:\LocalMachine\My\$($_.Thumbprint)" -DeleteKey }
+}
+
+# UI access off: what WinDict.exe would start in its place isn't trusted.
+function Disable-UIAccess {
+    Remove-ItemProperty $Key -Name UIAccess -ErrorAction SilentlyContinue
+    Remove-WinDictCertificates
 }
 
 function Restart-WinDict {
@@ -108,8 +119,7 @@ function Restart-WinDict {
 }
 
 if ($Disable) {
-    Remove-ItemProperty $Key -Name UIAccess -ErrorAction SilentlyContinue
-    Remove-WinDictCertificates
+    Disable-UIAccess
     Restart-WinDict
     return
 }
@@ -118,45 +128,55 @@ if ($Resign) {
     $on = Get-ItemProperty $Key -Name UIAccess -ErrorAction SilentlyContinue
     if (-not $on -or $on.UIAccess -ne 1) { return }
 }
-# What's signed and the certificate the machine trusts are both in this
-# folder: never one others than administrators can change. Windows grants
-# UI access only in such a folder anyway.
-if (-not (Test-AdminOnlyFolder $PSScriptRoot)) {
-    throw "Users other than administrators can change $PSScriptRoot, so WinDict can't have UI access there."
-}
-if (-not (Test-Path $Exe)) { throw "Executable not found: $Exe" }
+try {
+    # What's signed and the certificate the machine trusts are both in this
+    # folder: never one others than administrators can change. Windows
+    # grants UI access only in such a folder anyway.
+    if (-not (Test-AdminOnlyFolder $PSScriptRoot)) {
+        throw "Users other than administrators can change $PSScriptRoot, so WinDict can't have UI access there."
+    }
+    if (-not (Test-Path $Exe)) { throw "Executable not found: $Exe" }
 
-# A fresh certificate every time; old ones are removed. Its key is made in
-# the machine's store, which only administrators can read, not the user's.
-Remove-WinDictCertificates
-$cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $Subject `
-    -CertStoreLocation Cert:\LocalMachine\My -KeyExportPolicy NonExportable `
-    -NotAfter (Get-Date).AddYears(20)
-# Exported where only administrators can write, so it can't be swapped
-# before it's trusted.
-$cer = Join-Path $PSScriptRoot "windict-$($cert.Thumbprint).cer"
-try {
-    # Signed while nothing trusts the certificate yet, which Windows reports
-    # but doesn't stop.
-    Set-AuthenticodeSignature -FilePath $Exe -Certificate $cert -HashAlgorithm SHA256 | Out-Null
-    Export-Certificate -Cert $cert -FilePath $cer | Out-Null
-} finally {
-    # Without its private key the certificate can't sign anything else: it's
-    # gone before the machine trusts it, whatever happens.
-    Remove-Item "Cert:\LocalMachine\My\$($cert.Thumbprint)" -DeleteKey
-}
-try {
-    Import-Certificate -FilePath $cer -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
-    Import-Certificate -FilePath $cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher | Out-Null
-} finally {
-    Remove-Item $cer -ErrorAction SilentlyContinue
-}
-$signature = Get-AuthenticodeSignature -FilePath $Exe
-if ($signature.Status -ne 'Valid') {
+    # A fresh certificate every time; old ones are removed. Its key is made
+    # in the machine's store, which only administrators can read, not the
+    # user's.
     Remove-WinDictCertificates
-    throw "Signing failed: $($signature.StatusMessage)"
-}
+    $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $Subject `
+        -CertStoreLocation Cert:\LocalMachine\My -KeyExportPolicy NonExportable `
+        -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 `
+        -NotAfter (Get-Date).AddYears(20)
+    # Exported where only administrators can write, so it can't be swapped
+    # before it's trusted.
+    $cer = Join-Path $PSScriptRoot "windict-$($cert.Thumbprint).cer"
+    try {
+        # Signed while nothing trusts the certificate yet, which Windows
+        # reports but doesn't stop.
+        Set-AuthenticodeSignature -FilePath $Exe -Certificate $cert -HashAlgorithm SHA256 | Out-Null
+        Export-Certificate -Cert $cert -FilePath $cer | Out-Null
+    } finally {
+        # Without its private key the certificate can't sign anything else:
+        # it's gone before the machine trusts it, whatever happens.
+        Remove-Item "Cert:\LocalMachine\My\$($cert.Thumbprint)" -DeleteKey
+    }
+    try {
+        Import-Certificate -FilePath $cer -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
+        Import-Certificate -FilePath $cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher | Out-Null
+    } finally {
+        Remove-Item $cer -ErrorAction SilentlyContinue
+    }
+    $signature = Get-AuthenticodeSignature -FilePath $Exe
+    if ($signature.Status -ne 'Valid') {
+        throw "Signing failed: $($signature.StatusMessage)"
+    }
 
-if (-not (Test-Path $Key)) { New-Item $Key | Out-Null }
-Set-ItemProperty $Key -Name UIAccess -Value 1 -Type DWord
+    if (-not (Test-Path $Key)) { New-Item $Key | Out-Null }
+    Set-ItemProperty $Key -Name UIAccess -Value 1 -Type DWord
+} catch {
+    # Not left on with WinDict-uiaccess.exe unsigned or untrusted, as when
+    # -Resign fails after an update replaced it: WinDict.exe would keep
+    # trying to start it. The failure reported is the one that got here.
+    $failure = $_
+    try { Disable-UIAccess } catch { }
+    throw $failure
+}
 Restart-WinDict
