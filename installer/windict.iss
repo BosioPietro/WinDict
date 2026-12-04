@@ -7,9 +7,10 @@
 ; access is on, WinDict.exe hands over to it (see src/installed.rs).
 ;
 ; An update replaces both builds, so after every install the signing is done
-; again for those who turned UI access on. update.ps1 is the scheduled task's
-; script that downloads and runs the latest setup. wd.exe is WinDict on the
-; command line, and the folder is put on the PATH for it.
+; again for those who turned UI access on. update.ps1 registers the scheduled
+; task that runs WinDict.exe --apply-update, which downloads and runs the
+; latest setup (src/update.rs). wd.exe is WinDict on the command line, and
+; the folder is put on the PATH for it.
 ;
 ; Build with the three executables in ..\dist:
 ;     iscc /DVersion=0.26.0 installer\windict.iss
@@ -85,6 +86,7 @@ Source: "uiaccess.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "update.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [UninstallDelete]
+; Where older versions of update.ps1 downloaded the setup.
 Type: filesandordirs; Name: "{app}\.download-*"
 Type: files; Name: "{app}\update.log"
 ; Inno only removes folders it created itself.
@@ -108,8 +110,9 @@ Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""{app}\update.ps1"" -Register"; Flags: runhidden; Check: IsProtectedDir
 ; Through Explorer, so WinDict runs as the user, not elevated like Setup.
 Filename: "{win}\explorer.exe"; Parameters: """{app}\WinDict.exe"""; Description: "{cm:LaunchProgram,WinDict}"; Flags: postinstall nowait skipifsilent
-; Silent, as update.ps1 and the setup people download (src/setup.rs) run it:
-; WinDict comes back if it was running. The setup's own "Open" button may
+; Silent, as the update task (src/update.rs) and the setup people download
+; (src/setup.rs) run it: WinDict comes back if it was running. The update
+; task closes WinDict first, and starts it again itself. The setup's own "Open" button may
 ; start it once more, which exits at once as one is running (src/lib.rs).
 Filename: "{win}\explorer.exe"; Parameters: """{app}\WinDict.exe"""; Flags: nowait skipifnotsilent; Check: WasRunning
 

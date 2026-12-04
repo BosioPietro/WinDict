@@ -916,58 +916,10 @@ pub fn quietly(installer: &[u8], switches: &[OsString]) -> i32 {
 }
 
 /// Makes a new folder for the installer to be written out to and run from,
-/// in Windows' own temporary folder, that only administrators can write
-/// in: the installer runs elevated, so nothing else may swap it first. The
-/// user's %TEMP% won't do, as any app of theirs can write there.
+/// that only administrators can write in: the installer runs elevated, so
+/// nothing else may swap it first (see [`win::admin_temp_dir`]).
 fn work_folder() -> std::io::Result<PathBuf> {
-    let temp = win::windows_dir().join("Temp");
-    let mut error = None;
-    for _ in 0..8 {
-        let folder = temp.join(format!("WinDict-setup-{:016x}", random()));
-        match private_dir(&folder) {
-            Ok(()) => return Ok(folder),
-            // Taken, maybe on purpose: a folder made by someone else could
-            // let them in, so it's never used.
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => error = Some(e),
-            Err(e) => return Err(e),
-        }
-    }
-    Err(error.unwrap_or_else(|| std::io::ErrorKind::AlreadyExists.into()))
-}
-
-/// Creates the folder `path`, which mustn't exist, that only administrators
-/// and the system can open, whatever the folder it's in allows.
-fn private_dir(path: &Path) -> std::io::Result<()> {
-    use windows::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-    };
-    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-    use windows::Win32::Storage::FileSystem::CreateDirectoryW;
-    unsafe {
-        let mut descriptor = PSECURITY_DESCRIPTOR::default();
-        // Protected (nothing inherited): full control for the system and
-        // administrators, and no one else.
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            w!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"),
-            SDDL_REVISION_1,
-            &mut descriptor,
-            None,
-        )?;
-        let attributes = SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: descriptor.0,
-            bInheritHandle: false.into(),
-        };
-        let created = CreateDirectoryW(&HSTRING::from(path.as_os_str()), Some(&attributes));
-        let _ = LocalFree(Some(HLOCAL(descriptor.0)));
-        created.map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xFFFF))
-    }
-}
-
-/// A number no one can guess ahead of time, for a folder's name.
-fn random() -> u64 {
-    use std::hash::{BuildHasher, RandomState};
-    RandomState::new().hash_one(std::process::id())
+    win::admin_temp_dir("WinDict-setup")
 }
 
 /// Writes `installer` out into `folder`, made by [`work_folder`], and

@@ -223,6 +223,17 @@ pub(super) unsafe extern "system" fn main_proc(
             with_app(|app| app.finish_onboarding());
             LRESULT(0)
         }
+        // Another process asking WinDict to quit, as the update does before
+        // the setup replaces it: handled as Quit in the menu, once the app
+        // state is free.
+        WM_CLOSE => {
+            post(WM_APP_QUIT, WPARAM(0), LPARAM(0));
+            LRESULT(0)
+        }
+        WM_APP_QUIT => {
+            with_app(|app| app.on_command(Command::Quit));
+            LRESULT(0)
+        }
         WM_APP_RECORD_KEY => {
             let key = VIRTUAL_KEY(wparam.0 as u16);
             let modifiers = HOT_KEY_MODIFIERS((lparam.0 & 0xFFFF) as u32);

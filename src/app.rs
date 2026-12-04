@@ -81,7 +81,8 @@ use state::{
     Translated, Translating, TranslationKey, Wiki,
 };
 
-const MAIN_CLASS: PCWSTR = w!("WinDict.Main");
+/// The main window's class, which the update finds WinDict by.
+pub(crate) const MAIN_CLASS: PCWSTR = w!("WinDict.Main");
 const POPUP_CLASS: PCWSTR = w!("WinDict.Popup");
 const MENU_CLASS: PCWSTR = w!("WinDict.Menu");
 const SETTINGS_CLASS: PCWSTR = w!("WinDict.Settings");
@@ -126,6 +127,9 @@ const WM_APP_SNIPPED: u32 = WM_APP + 16;
 /// Paste what [`CaptureThread::paste`] sent: posted to the capture thread,
 /// only to wake it, as the text goes through a channel.
 const WM_APP_PASTE: u32 = WM_APP + 17;
+/// Quit, as the menu's Quit does: posted by the main window when another
+/// process, such as the update, asks it to close.
+const WM_APP_QUIT: u32 = WM_APP + 18;
 /// How long quitting waits for the capture thread to put the clipboard back.
 const CAPTURE_STOP_MS: u32 = 3000;
 

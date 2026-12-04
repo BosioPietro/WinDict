@@ -24,7 +24,8 @@ use crate::win;
 const KEY: PCWSTR = w!("Software\\WinDict");
 /// What the shortcut and the Run entry start.
 pub const LAUNCHER: &str = "WinDict.exe";
-const UIACCESS: &str = "WinDict-uiaccess.exe";
+/// The build with UI access, beside it.
+pub const UIACCESS: &str = "WinDict-uiaccess.exe";
 
 /// The folder WinDict is installed in, if this is the installed copy.
 pub fn dir() -> Option<PathBuf> {

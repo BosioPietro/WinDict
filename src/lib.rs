@@ -95,6 +95,10 @@ use windows::UI::Composition::Compositor;
 /// Runs WinDict until it's quit from the tray, unless it's running already.
 pub fn run() -> windows::core::Result<()> {
     harden_dll_search();
+    // Started by the update task, elevated: never the app, nor handed over.
+    if let Some(task) = update::Task::from_args() {
+        std::process::exit(task.run());
+    }
     // Started from the Jump List.
     let task = jumplist::from_args();
     // With UI access on, the installed WinDict.exe runs the build that has
