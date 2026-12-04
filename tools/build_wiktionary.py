@@ -71,6 +71,19 @@ def related(words, word):
     return out[:MAX_RELATED]
 
 
+def fold(word, language):
+    """A word as the frequency lists have it: casefolded, with Turkish's
+    dotted and dotless i kept apart, and its apostrophes straight (as
+    `fold` in src/gloss.rs)."""
+    if language == "tr":
+        word = word.replace("I", "ı").replace("İ", "i")
+    return re.sub("[’ʼ]", "'", word.casefold())
+
+
+def merged(have, more):
+    return (have + [w for w in more if w not in have])[:MAX_RELATED]
+
+
 def is_form(sense):
     return "form-of" in sense.get("tags", []) or bool(sense.get("form_of"))
 
@@ -105,72 +118,77 @@ def main(path, language, out):
     page = {}  # key -> its page's (synonyms, antonyms)
     reverse = {}  # (code, foreign word in lowercase) -> keys it translates
 
-    for line in open_extract(path):
-        e = json.loads(line)
-        if e.get("lang_code") != language or not e.get("word"):
-            continue
-        word, pos = e["word"].strip(), POS.get(e.get("pos"))
-        key = word.lower()
-        senses = e.get("senses", [])
-        for s in senses:
-            if is_form(s):
-                for base in s.get("form_of", []):
-                    b = (base.get("word") or "").strip().lower()
-                    if b and b != key:
-                        bases.setdefault(key, []).append(b)
-        if pos is None:
-            continue
-        defined = []
-        for s in senses:
-            glosses = [g.strip() for g in s.get("glosses", []) if g.strip()]
-            if is_form(s) or not glosses or BROKEN_GLOSS.search(glosses[0]):
+    with open_extract(path) as lines:
+        for line in lines:
+            e = json.loads(line)
+            if e.get("lang_code") != language or not e.get("word"):
                 continue
-            examples = [x["text"].strip() for x in s.get("examples", []) if (x.get("text") or "").strip()]
-            defined.append((glosses[-1].rstrip(" ;:,"), examples))
-        # The word in the other languages, in the order of its senses.
-        found = []
-        for t in e.get("translations", []):
-            code = TARGETS.get(t.get("lang_code"))
-            translation = " ".join((t.get("word") or "").split())
-            if code and code != language and TRANSLATION.match(translation):
-                found.append((code, translation))
-        if not defined and not found:
-            continue
-        entry = entries.setdefault(key, new_entry())
-        spelt.setdefault(key, []).append(word)
-        for code, translation in found:
-            words = entry["translations"].setdefault(code, [])
-            if translation not in words:
-                words.append(translation)
-            keys = reverse.setdefault((code, translation.lower()), [])
-            if key not in keys:
-                keys.append(key)
-        # A page whose glosses the extractor couldn't make out ("casa") is
-        # kept for its translations, with nothing to define it by.
-        if not defined:
-            continue
-        for f in e.get("forms", []):
-            form = (f.get("form") or "").strip().lower()
-            if NOT_FORMS & set(f.get("tags", [])):
+            word, pos = e["word"].strip(), POS.get(e.get("pos"))
+            key = word.lower()
+            senses = e.get("senses", [])
+            for s in senses:
+                if is_form(s):
+                    for base in s.get("form_of", []):
+                        b = (base.get("word") or "").strip().lower()
+                        if b and b != key:
+                            bases.setdefault(key, []).append(b)
+            if pos is None:
                 continue
-            if form and form != key and RELATED_WORD.match(form):
-                bases.setdefault(form, []).append(key)
+            defined = []
+            for s in senses:
+                glosses = [g.strip() for g in s.get("glosses", []) if g.strip()]
+                if is_form(s) or not glosses or BROKEN_GLOSS.search(glosses[0]):
+                    continue
+                examples = [x["text"].strip() for x in s.get("examples", []) if (x.get("text") or "").strip()]
+                defined.append((glosses[-1].rstrip(" ;:,"), examples))
+            # The word in the other languages, in the order of its senses.
+            found = []
+            for t in e.get("translations", []):
+                code = TARGETS.get(t.get("lang_code"))
+                translation = " ".join((t.get("word") or "").split())
+                if code and code != language and TRANSLATION.match(translation):
+                    found.append((code, translation))
+            if not defined and not found:
+                continue
+            entry = entries.setdefault(key, new_entry())
+            spelt.setdefault(key, []).append(word)
+            for code, translation in found:
+                words = entry["translations"].setdefault(code, [])
+                if translation not in words:
+                    words.append(translation)
+                keys = reverse.setdefault((code, translation.lower()), [])
+                if key not in keys:
+                    keys.append(key)
+            # A page whose glosses the extractor couldn't make out ("casa") is
+            # kept for its translations, with nothing to define it by.
+            if not defined:
+                continue
+            for f in e.get("forms", []):
+                form = (f.get("form") or "").strip().lower()
+                if NOT_FORMS & set(f.get("tags", [])):
+                    continue
+                if form and form != key and RELATED_WORD.match(form):
+                    bases.setdefault(form, []).append(key)
 
-        # A page's synonyms and opposites are the same for each of its parts
-        # of speech.
-        page.setdefault(key, (related(e.get("synonyms", []), word), related(e.get("antonyms", []), word)))
-        ids = []
-        for definition, examples in defined[:MAX_SENSES]:
-            ids.append(len(synsets))
-            synsets.append(([word], definition, examples))
-            antonyms.append([[]])
-        # The same part of speech twice (two etymologies): one list of senses.
-        for i, (p, total, sense_ids) in enumerate(entry["pos"]):
-            if p == pos:
-                entry["pos"][i] = (p, total + len(defined), (sense_ids + ids)[:MAX_SENSES])
-                break
-        else:
-            entry["pos"].append((pos, len(defined), ids))
+            # A page's synonyms and opposites are the same for each of its parts
+            # of speech, wherever the extract has them.
+            synonyms, opposites = page.get(key, ([], []))
+            page[key] = (merged(synonyms, related(e.get("synonyms", []), word)),
+                         merged(opposites, related(e.get("antonyms", []), word)))
+            # The same part of speech twice (two etymologies): one list of senses,
+            # with only the senses there's room for in it.
+            at = next((i for i, (p, _, _) in enumerate(entry["pos"]) if p == pos), None)
+            sense_ids = entry["pos"][at][2] if at is not None else []
+            ids = []
+            for definition, examples in defined[:MAX_SENSES - len(sense_ids)]:
+                ids.append(len(synsets))
+                synsets.append(([word], definition, examples))
+                antonyms.append([[]])
+            if at is not None:
+                _, total, _ = entry["pos"][at]
+                entry["pos"][at] = (pos, total + len(defined), sense_ids + ids)
+            else:
+                entry["pos"].append((pos, len(defined), ids))
 
     for key, entry in entries.items():
         # Keep the lowercase form unless the word only appears capitalised ("Roma").
@@ -197,7 +215,8 @@ def main(path, language, out):
             words = [w.lower() for w in entries[key]["translations"].get(code, [])]
             position = words.index(foreign) if foreign in words else len(words)
             senses = sum(total for _, total, _ in entries[key]["pos"])
-            return (ranks.get(key, unranked), position, -senses, key)
+            rank = ranks.get(fold(entries[key]["display"], language), unranked)
+            return (rank, position, -senses, key)
         return key_of
 
     for (code, foreign), keys in reverse.items():

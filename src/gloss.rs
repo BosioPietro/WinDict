@@ -77,8 +77,12 @@ pub fn gloss(
     };
     let language = match candidates[..] {
         [] => return None,
-        [only] => only,
-        // Told by the commonest words of each, which is quicker than by all.
+        // A passage in Japanese, Chinese or Korean isn't cut into words the
+        // lists have until it's glossed, so there's no counting them.
+        [only] if language.is_some() || ["ja", "zh-CN", "ko"].contains(&only) => only,
+        // Told by the commonest words of each, which is quicker than by all;
+        // even a language alone in its script must have enough of the
+        // passage's words to be the one it's in.
         _ => {
             let heads: Vec<(&str, String)> = sections()
                 .filter(|(code, _)| candidates.contains(code))
@@ -162,7 +166,10 @@ enum Script {
 fn script(c: char) -> Script {
     match c as u32 {
         0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F => Script::Kana,
-        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FFFF => Script::Han,
+        // "々" repeats the character before it: "人々", "時々".
+        0x3005 | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FFFF => {
+            Script::Han
+        }
         0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF => Script::Hangul,
         0x0370..=0x03FF | 0x1F00..=0x1FFF => Script::Greek,
         0x0400..=0x04FF => Script::Cyrillic,
@@ -175,15 +182,16 @@ fn is_katakana(c: char) -> bool {
     matches!(c as u32, 0x30A0..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F)
 }
 
-/// The languages `text` could be in, by how it's written: Japanese once
-/// there's any kana, Chinese for characters alone, and otherwise the
-/// languages of the script most of its letters are in.
+/// The languages `text` could be in, by how it's written: those of the
+/// script most of its letters are in, kana counting with Chinese
+/// characters, which are Japanese once there's any kana among them.
 fn candidates(text: &str) -> Vec<&'static str> {
     let letters = || text.chars().filter(|c| c.is_alphabetic()).map(script);
-    if letters().any(|s| s == Script::Kana) {
-        return vec!["ja"];
-    }
-    let count = |script| letters().filter(|&s| s == script).count();
+    let count = |script| {
+        letters()
+            .filter(|&s| s == script || (script == Script::Han && s == Script::Kana))
+            .count()
+    };
     let scripts = [
         Script::Han,
         Script::Hangul,
@@ -193,6 +201,7 @@ fn candidates(text: &str) -> Vec<&'static str> {
     ];
     let most = scripts.into_iter().max_by_key(|&s| count(s));
     match most.filter(|&s| count(s) > 0) {
+        Some(Script::Han) if letters().any(|s| s == Script::Kana) => vec!["ja"],
         Some(Script::Han) => vec!["zh-CN"],
         Some(Script::Hangul) => vec!["ko"],
         Some(Script::Greek) => vec!["el"],
@@ -209,16 +218,20 @@ fn candidates(text: &str) -> Vec<&'static str> {
 /// The list of the language `text` is likeliest in: the one with the most
 /// of its words, the `preferred` languages first in a tie.
 fn detect<'a>(text: &str, lists: &'a [List], preferred: &[LangCode]) -> Option<&'a List<'a>> {
-    let words: Vec<String> = tokens(text)
+    let words: Vec<&str> = tokens(text)
         .filter(|t| !t.has_digits)
-        .map(|t| fold(&text[t.range], ""))
+        .map(|t| &text[t.range])
         .collect();
     if words.is_empty() {
         return None;
     }
     let rank = |list: &List| {
         let preference = preferred.iter().position(|p| p == list.language);
-        let known = words.iter().filter(|w| list.has(w)).count();
+        // Folded as each language does: Turkish "I" is "ı", not "i".
+        let known = words
+            .iter()
+            .filter(|w| list.has(&fold(w, list.language)))
+            .count();
         (known, std::cmp::Reverse(preference.unwrap_or(usize::MAX)))
     };
     // The first of the most, as the lists are in the order of preference.
@@ -298,12 +311,12 @@ impl<'a> List<'a> {
         if self.language == "de" {
             return false;
         }
-        // Mid-sentence: what's before it, past spaces and quotes, isn't
-        // the end of one.
+        // Mid-sentence: what's before it, past spaces, quotes and brackets,
+        // isn't the end of one ("(See below.) Word").
         let before = text[..token.range.start]
             .chars()
             .rev()
-            .find(|c| !c.is_whitespace() && !"\"'«»“”‘’„(¿¡—–-".contains(*c));
+            .find(|c| !c.is_whitespace() && !"\"'«»“”‘’„()[]¿¡—–-".contains(*c));
         before.is_some_and(|c| !".!?:;…。！？".contains(c))
     }
 
@@ -689,6 +702,59 @@ mod tests {
             "{:?}",
             zh.words().collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn detects_turkish_by_its_own_capital_i() {
+        let lists: Vec<(&str, String)> = sections()
+            .filter(|(code, _)| ["tr", "en"].contains(code))
+            .map(|(code, packed)| (code, unpack(packed, None).unwrap()))
+            .collect();
+        let lists: Vec<List> = lists.iter().map(|(c, w)| List::new(c, w)).collect();
+        let tr = lists.iter().find(|l| l.language == "tr").unwrap();
+        assert!(tr.has("ılık") || tr.has("ısı"), "a word with ı");
+        let text = "IŞIK İSTANBUL ILIK ISI İYİ İKİ";
+        let found = detect(text, std::slice::from_ref(tr), &[]);
+        assert!(found.is_some(), "{text}");
+    }
+
+    #[test]
+    fn a_kana_in_english_is_still_english() {
+        let text = "The festival, which the locals call the の festival, drew enormous crowds again this year.";
+        assert_eq!(glossed(text).language, "en");
+        assert_eq!(candidates("私は東京で生き残った。"), ["ja"]);
+        assert_eq!(candidates("我们在中国学习。"), ["zh-CN"]);
+    }
+
+    #[test]
+    fn keeps_the_iteration_mark_with_its_character() {
+        let text = "人々は時々様々な話をする。";
+        let runs: Vec<&str> = tokens(text).map(|t| &text[t.range]).collect();
+        assert_eq!(runs, ["人々は時々様々な話をする"]);
+        let gloss = glossed(text);
+        assert_eq!(gloss.language, "ja");
+        for word in gloss.words() {
+            assert!(!word.starts_with('々'), "{word}");
+            assert_ne!(word, "人", "{:?}", gloss.words().collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn a_sentence_can_start_after_brackets() {
+        let words = uncommon(
+            "It was a long day at the office (as usual.) Obsequious people kept on talking to him.",
+        );
+        assert_eq!(words, ["Obsequious"]);
+        let words =
+            uncommon("They talked about it [at length]. Obsequious people kept on talking.");
+        assert_eq!(words, ["Obsequious"]);
+    }
+
+    #[test]
+    fn a_script_alone_is_no_language() {
+        assert_eq!(gloss("ξψζ φχψ ωξζ ψψφ", None, &[], &none), None);
+        let given = gloss("ξψζ φχψ", Some(&"el".into()), &[], &none).unwrap();
+        assert_eq!(given.language, "el");
     }
 
     #[test]

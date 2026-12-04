@@ -29,10 +29,16 @@ def clean_lemma(word):
 
 
 def parse_gloss(gloss):
+    """A gloss's definition and examples: the examples are quoted after it,
+    each after a semicolon, so a quote inside the definition ("the letter
+    "a" written twice") is part of it."""
     gloss = gloss.strip()
-    examples = [e.strip() for e in re.findall(r'"([^"]+)"', gloss) if e.strip()]
-    definition = gloss.split('"')[0].strip().rstrip(";").strip() if '"' in gloss else gloss
-    return definition or gloss.strip(), examples
+    start = re.search(r'(?:^|;)\s*"', gloss)
+    if start is None:
+        return gloss, []
+    examples = [e.strip() for e in re.findall(r'"([^"]+)"', gloss[start.start():]) if e.strip()]
+    definition = gloss[:start.start()].strip().rstrip(";").strip()
+    return definition or gloss, examples
 
 
 def ends_in_consonant_y(word):
@@ -43,6 +49,21 @@ def doubles(word):
     """Whether `word` doubles its last letter before a suffix ("hop" → "hopping")."""
     return (len(word) >= 3 and word[-1] not in "aeiouwxy" and word[-2] in "aeiou"
             and word[-3] not in "aeiou")
+
+
+def syllables(word):
+    return len(re.findall(r"[aeiouy]+", word))
+
+
+def suffixed(word, *suffixes):
+    """`word` with each suffix, its last letter doubled if it doubles. A word
+    of one syllable always does ("hopping"); one of more does when the stress
+    is on its last syllable ("admitting", not "visitting"), which spelling
+    doesn't tell, so it gets both."""
+    if not doubles(word):
+        return [[word + s for s in suffixes]]
+    doubled = [word + word[-1] + s for s in suffixes]
+    return [doubled] if syllables(word) == 1 else [[word + s for s in suffixes], doubled]
 
 
 def s_form(word):
@@ -62,6 +83,8 @@ def noun_forms(word):
 
 
 def verb_forms(word):
+    if doubles(word):
+        return [s_form(word)] + [f for forms in suffixed(word, "ed", "ing") for f in forms]
     if word.endswith("e"):
         past = word + "d"
     elif ends_in_consonant_y(word):
@@ -78,6 +101,8 @@ def verb_forms(word):
 
 
 def adjective_forms(word):
+    if doubles(word):
+        return [f for forms in suffixed(word, "er", "est") for f in forms]
     if word.endswith("e"):
         return [word + "r", word + "st"]
     if ends_in_consonant_y(word):
@@ -110,7 +135,9 @@ def main(root, out):
     ids = {}  # (pos, offset) -> id
     pointers = []  # antonyms: (synset id, lemma index, (pos, offset), their lemma index)
     for pos, name in POS_FILES.items():
-        for line in (root / f"data.{name}").open(encoding="utf-8"):
+        with (root / f"data.{name}").open(encoding="utf-8") as lines:
+            lines = list(lines)
+        for line in lines:
             if not line[:1].isdigit():
                 continue
             head, _, gloss = line.partition(" | ")
@@ -120,7 +147,9 @@ def main(root, out):
             rest = fields[4 + 2 * count:]
             for i in range(int(rest[0])):
                 symbol, offset, target_pos, source_target = rest[1 + 4 * i:5 + 4 * i]
-                if symbol == "!":
+                # A pointer between synsets ("0000") rather than between two
+                # of their words names no word to be the opposite of.
+                if symbol == "!" and source_target != "0000":
                     # Satellite adjectives (s) are in data.adj too.
                     target_pos = "a" if target_pos == "s" else target_pos
                     pointers.append((len(synsets), int(source_target[:2], 16) - 1,
@@ -136,7 +165,9 @@ def main(root, out):
 
     entries = {}  # key -> {"display", "redirects", "pos": [(pos, total senses, [ids])]}
     for pos, name in POS_FILES.items():
-        for line in (root / f"index.{name}").open(encoding="utf-8"):
+        with (root / f"index.{name}").open(encoding="utf-8") as lines:
+            lines = list(lines)
+        for line in lines:
             if line.startswith(" ") or not line.strip():
                 continue
             fields = line.split()
@@ -152,8 +183,12 @@ def main(root, out):
         entry["display"] = key if key in entry["forms"] or not entry["forms"] else entry["forms"][0]
 
     for name in POS_FILES.values():
-        for line in (root / f"{name}.exc").open(encoding="utf-8"):
+        with (root / f"{name}.exc").open(encoding="utf-8") as lines:
+            lines = list(lines)
+        for line in lines:
             words = [w.replace("_", " ") for w in line.split()]
+            if not words:
+                continue
             form, bases = words[0], [b for b in words[1:] if b in entries and b != words[0]]
             if not bases:
                 continue
