@@ -116,7 +116,19 @@ pub(crate) struct SearchBox {
     empty: bool,
     /// How long the caret waits to show, next time what's typed is shown.
     caret_hold: u64,
+    /// What the box shows, to draw it again from: its heading, what the
+    /// shortcut that opened it does, what's typed (with the caret and the
+    /// selection), and the suggestions or the note in their place.
+    heading: String,
+    purpose: Shortcut,
+    typed: (String, u32, Option<(u32, u32)>),
+    items: Vec<Suggestion>,
+    note_text: Option<String>,
 }
+
+/// A suggestion under the field: the word, what it's a form of, how many
+/// of its first characters to bold as typed, and the code of its language.
+type Suggestion = (String, Option<String>, usize, Option<String>);
 
 impl SearchBox {
     /// The box, in the `card`, under `above`: the heading, which rises
@@ -227,6 +239,11 @@ impl SearchBox {
             shift: 0.0,
             empty: true,
             caret_hold: 0,
+            heading: String::new(),
+            purpose: Shortcut::default(),
+            typed: Default::default(),
+            items: Vec::new(),
+            note_text: None,
         })
     }
 
@@ -246,89 +263,25 @@ impl SearchBox {
         purpose: Shortcut,
         delay: u64,
     ) -> Result<f32> {
-        let (glyph, placeholder, enter) = match purpose {
-            Shortcut::Lookup => (SEARCH_GLYPH, tr().search_placeholder, tr().key_look_up),
-            Shortcut::Translate => (
-                TRANSLATE_GLYPH,
-                tr().translate_placeholder,
-                tr().key_translate,
-            ),
-        };
         (self.active, self.scale, self.shift, self.empty) = (true, s, 0.0, true);
         (self.room, self.caret_hold) = (0.0, 0);
-        let width = CARD_W - 2.0 * PAD_X;
-        self.fill.SetColor(theme.field())?;
-        self.stroke_brush.SetColor(theme.border())?;
-        self.underline_brush.SetColor(theme.accent)?;
-        self.caret_brush.SetColor(theme.accent)?;
-        self.selection_brush.SetColor(theme.selection())?;
+        (self.heading, self.purpose) = (title.to_owned(), purpose);
+        self.typed = Default::default();
+        (self.items, self.note_text) = (Vec::new(), None);
+        let title_at = self.lay_out(renderer, theme)?;
+        self.drop_old_title()?;
 
-        let heading = renderer.layout_line(title, Face::Title, Ink::Primary, width - TITLE_ROOM)?;
-        self.title_line = heading.first_line_bottom();
-        let title_size = self.title.show(renderer, &heading, s, theme)?;
-        Animator::stop(&self.old_title.visual, &["Opacity"]);
-        self.old_title.visual.SetOpacity(0.0)?;
-        self.old_title.clear();
-        let title_at = v3((PAD_X * s).round(), (PAD_TOP * s).round());
-
-        // The field.
-        let (field_w, field_h) = ((width * s).round(), (FIELD_H * s).round());
-        let field_y = title_at.Y + title_size.Y + (TITLE_GAP * s).round();
-        self.field_at = v3(title_at.X, field_y);
-        self.field_size = v2(field_w, field_h);
-        self.field.SetSize(self.field_size)?;
-        self.field_clip.SetSize(self.field_size)?;
-        let r = FIELD_RADIUS * s;
-        self.field_clip.SetCornerRadius(v2(r, r))?;
-        self.stroke.SetSize(self.field_size)?;
-        self.stroke_geometry
-            .SetSize(v2(field_w - 1.0, field_h - 1.0))?;
-        self.stroke_geometry.SetOffset(v2(0.5, 0.5))?;
-        self.stroke_geometry.SetCornerRadius(v2(r - 0.5, r - 0.5))?;
-        let line = (UNDERLINE_H * s).round().max(1.0);
-        self.underline.SetSize(v2(field_w, line))?;
-        self.underline.SetOffset(v3(0.0, field_h - line))?;
-        self.underline.SetCenterPoint(Vector3 {
-            X: field_w / 2.0,
-            Y: 0.0,
-            Z: 0.0,
-        })?;
-
-        let magnifier = renderer.layout_line(glyph, Face::Button, Ink::Secondary, GLYPH_W)?;
-        let size = self.glyph.show(renderer, &magnifier, s, theme)?;
-        self.glyph.visual.SetOffset(v3(
-            (GLYPH_X * s).round(),
-            ((field_h - size.Y) / 2.0).round(),
-        ))?;
-
-        // The text, its placeholder and the caret.
-        let host_x = (TEXT_X * s).round();
-        self.text_host.SetOffset(v3(host_x, 0.0))?;
-        self.text_host
-            .SetSize(v2(field_w - host_x - (TEXT_PAD_RIGHT * s).round(), field_h))?;
-        let hint = renderer.layout_line(placeholder, Face::Query, Ink::Tertiary, width)?;
-        let size = self.placeholder.show(renderer, &hint, s, theme)?;
-        self.query_y = ((field_h - size.Y) / 2.0).round();
         Animator::stop(&self.placeholder.visual, &["Opacity"]);
         self.placeholder.visual.SetOpacity(1.0)?;
-        self.placeholder.visual.SetOffset(v3(0.0, self.query_y))?;
         self.query.clear();
         Animator::stop(&self.query.visual, &["Offset", "Opacity"]);
         self.query.visual.SetOffset(v3(0.0, self.query_y))?;
         self.query.visual.SetOpacity(1.0)?;
-        let (_, _, caret, _) = renderer.layout_query("", 0, None, width)?;
-        self.caret_y = self.query_y + (caret.top * s).round();
-        self.caret.SetSize(v2(
-            (CARET_W * s).round().max(1.0),
-            (caret.height * s).round(),
-        ))?;
         Animator::stop(&self.caret, &["Offset"]);
         self.caret.SetOffset(v3(0.0, self.caret_y))?;
         self.selection.SetOpacity(0.0)?;
 
         // No suggestions yet.
-        self.list
-            .SetOffset(v3(0.0, field_y + field_h + (LIST_GAP * s).round()))?;
         Animator::stop(&self.list, &["Opacity"]);
         self.list.SetOpacity(1.0)?;
         for row in &self.rows {
@@ -340,17 +293,9 @@ impl SearchBox {
         self.note.visual.SetOpacity(0.0)?;
         self.note.clear();
         (self.count, self.selected, self.noted) = (0, None, false);
-        self.highlight_brush.SetColor(theme.highlight())?;
-        let row_size = v2(field_w, (ROW_H * s).round());
-        self.highlight.SetSize(row_size)?;
-        self.highlight_clip.SetSize(row_size)?;
-        let r = ROW_RADIUS * s;
-        self.highlight_clip.SetCornerRadius(v2(r, r))?;
         Animator::stop(&self.highlight, &["Opacity", "Offset"]);
         self.highlight.SetOpacity(0.0)?;
 
-        let keys = renderer.layout_keys(&[("Enter", enter), ("Esc", tr().key_close)])?;
-        self.footer_h = self.footer.show(renderer, &keys, s, theme)?.Y;
         let footer_at = v3(title_at.X, self.footer_y(0));
         let height = self.height(0);
 
@@ -391,6 +336,154 @@ impl SearchBox {
         Ok(height)
     }
 
+    /// Draws the box again as it is, at once, `s` pixels per DIP and in
+    /// `theme`: the GPU was lost, the colors changed, or the card is drawn
+    /// at another scale. What's typed, the caret, the selection and the
+    /// suggestions stay as they are. Returns its height in pixels.
+    pub(crate) fn redraw(
+        &mut self,
+        renderer: &Renderer,
+        anim: &Animator,
+        theme: &Theme,
+        s: f32,
+    ) -> Result<f32> {
+        let old = std::mem::replace(&mut self.scale, s);
+        if self.room > 0.0 {
+            self.room = (self.room * s / old).ceil();
+        }
+        let title_at = self.lay_out(renderer, theme)?;
+        // A heading on its way out is simply gone.
+        self.drop_old_title()?;
+        // Everything's where it rests, revealed.
+        self.visual.SetOpacity(1.0)?;
+        let shown = self.count.max(self.noted as usize);
+        let footer_at = v3(title_at.X, self.footer_y(shown));
+        let parts: [(Visual, Vector3); 3] = [
+            (self.title.visual.cast()?, title_at),
+            (self.field.cast()?, self.field_at),
+            (self.footer.visual.cast()?, footer_at),
+        ];
+        for (part, rest) in &parts {
+            Animator::stop(part, &["Opacity", "Offset"]);
+            part.SetOpacity(1.0)?;
+            part.SetOffset(*rest)?;
+        }
+        Animator::stop(&self.underline, &["Scale"]);
+        self.underline.SetScale(scale(1.0))?;
+
+        self.shift = 0.0;
+        self.show_query(renderer, anim, theme, false)?;
+        let shown = self.show_rows(renderer, anim, theme, false)?;
+        if let Some(row) = self.selected {
+            Animator::stop(&self.highlight, &["Offset"]);
+            self.highlight.SetOffset(self.highlight_at(row))?;
+        }
+        Ok(self.height(shown))
+    }
+
+    /// Puts the footer where it rests now, at once.
+    pub(crate) fn settle_footer(&self) -> Result<()> {
+        let shown = self.count.max(self.noted as usize);
+        let footer = &self.footer.visual;
+        Animator::stop(footer, &["Offset"]);
+        footer.SetOffset(v3(self.field_at.X, self.footer_y(shown)))
+    }
+
+    /// Lays out and draws the box's parts, at its scale and in `theme`,
+    /// for what the shortcut it's for does: everything but what's typed
+    /// and the suggestions. Returns where the heading rests, in pixels.
+    fn lay_out(&mut self, renderer: &Renderer, theme: &Theme) -> Result<Vector3> {
+        let s = self.scale;
+        let (glyph, placeholder, enter) = match self.purpose {
+            Shortcut::Lookup => (SEARCH_GLYPH, tr().search_placeholder, tr().key_look_up),
+            Shortcut::Translate => (
+                TRANSLATE_GLYPH,
+                tr().translate_placeholder,
+                tr().key_translate,
+            ),
+        };
+        let width = CARD_W - 2.0 * PAD_X;
+        self.fill.SetColor(theme.field())?;
+        self.stroke_brush.SetColor(theme.border())?;
+        self.underline_brush.SetColor(theme.accent)?;
+        self.caret_brush.SetColor(theme.accent)?;
+        self.selection_brush.SetColor(theme.selection())?;
+
+        let title = &self.heading;
+        let heading = renderer.layout_line(title, Face::Title, Ink::Primary, width - TITLE_ROOM)?;
+        self.title_line = heading.first_line_bottom();
+        let title_size = self.title.show(renderer, &heading, s, theme)?;
+        let title_at = v3((PAD_X * s).round(), (PAD_TOP * s).round());
+
+        // The field.
+        let (field_w, field_h) = ((width * s).round(), (FIELD_H * s).round());
+        let field_y = title_at.Y + title_size.Y + (TITLE_GAP * s).round();
+        self.field_at = v3(title_at.X, field_y);
+        self.field_size = v2(field_w, field_h);
+        self.field.SetSize(self.field_size)?;
+        self.field_clip.SetSize(self.field_size)?;
+        let r = FIELD_RADIUS * s;
+        self.field_clip.SetCornerRadius(v2(r, r))?;
+        self.stroke.SetSize(self.field_size)?;
+        self.stroke_geometry
+            .SetSize(v2(field_w - 1.0, field_h - 1.0))?;
+        self.stroke_geometry.SetOffset(v2(0.5, 0.5))?;
+        self.stroke_geometry.SetCornerRadius(v2(r - 0.5, r - 0.5))?;
+        let line = (UNDERLINE_H * s).round().max(1.0);
+        self.underline.SetSize(v2(field_w, line))?;
+        self.underline.SetOffset(v3(0.0, field_h - line))?;
+        self.underline.SetCenterPoint(Vector3 {
+            X: field_w / 2.0,
+            Y: 0.0,
+            Z: 0.0,
+        })?;
+
+        let magnifier = renderer.layout_line(glyph, Face::Button, Ink::Secondary, GLYPH_W)?;
+        let size = self.glyph.show(renderer, &magnifier, s, theme)?;
+        self.glyph.visual.SetOffset(v3(
+            (GLYPH_X * s).round(),
+            ((field_h - size.Y) / 2.0).round(),
+        ))?;
+
+        // The text, its placeholder and the caret.
+        let host_x = (TEXT_X * s).round();
+        self.text_host.SetOffset(v3(host_x, 0.0))?;
+        self.text_host
+            .SetSize(v2(field_w - host_x - (TEXT_PAD_RIGHT * s).round(), field_h))?;
+        let hint = renderer.layout_line(placeholder, Face::Query, Ink::Tertiary, width)?;
+        let size = self.placeholder.show(renderer, &hint, s, theme)?;
+        self.query_y = ((field_h - size.Y) / 2.0).round();
+        self.placeholder.visual.SetOffset(v3(0.0, self.query_y))?;
+        let (_, _, caret, _) = renderer.layout_query("", 0, None, width)?;
+        self.caret_y = self.query_y + (caret.top * s).round();
+        self.caret.SetSize(v2(
+            (CARET_W * s).round().max(1.0),
+            (caret.height * s).round(),
+        ))?;
+
+        // The suggestions' list and the highlight on the picked one.
+        self.list
+            .SetOffset(v3(0.0, field_y + field_h + (LIST_GAP * s).round()))?;
+        self.highlight_brush.SetColor(theme.highlight())?;
+        let row_size = v2(field_w, (ROW_H * s).round());
+        self.highlight.SetSize(row_size)?;
+        self.highlight_clip.SetSize(row_size)?;
+        let r = ROW_RADIUS * s;
+        self.highlight_clip.SetCornerRadius(v2(r, r))?;
+
+        let keys = renderer.layout_keys(&[("Enter", enter), ("Esc", tr().key_close)])?;
+        self.footer_h = self.footer.show(renderer, &keys, s, theme)?.Y;
+        Ok(title_at)
+    }
+
+    /// Hides the heading the box last cross-faded from, and lets go of it.
+    fn drop_old_title(&self) -> Result<()> {
+        Animator::stop(&self.old_title.visual, &["Opacity"]);
+        self.old_title.visual.SetOpacity(0.0)?;
+        self.old_title.clear();
+        Ok(())
+    }
+
     /// Shows `text` in the field. The caret glides to `at` (UTF-16 units
     /// in), the text scrolls to keep it in view, and the placeholder fades
     /// out or back in. What's `selected` (from where to where, likewise)
@@ -404,10 +497,26 @@ impl SearchBox {
         at: u32,
         selected: Option<(u32, u32)>,
     ) -> Result<()> {
+        self.typed = (text.to_owned(), at, selected);
+        self.show_query(renderer, anim, theme, true)
+    }
+
+    /// Shows what's typed, the caret and the selection, gliding the caret
+    /// and the text and fading the placeholder with `glide`, or else put
+    /// at once.
+    fn show_query(
+        &mut self,
+        renderer: &Renderer,
+        anim: &Animator,
+        theme: &Theme,
+        glide: bool,
+    ) -> Result<()> {
         let s = self.scale;
+        let (text, at, selected) = (&self.typed.0, self.typed.1, self.typed.2);
         let room = self.text_host.Size()?.X;
         let (layout, width, caret, span) = renderer.layout_query(text, at, selected, room / s)?;
-        if text.is_empty() {
+        let empty = text.is_empty();
+        if empty {
             self.query.clear();
         } else {
             self.query.show(renderer, &layout, s, theme)?;
@@ -423,12 +532,16 @@ impl SearchBox {
             .min(x)
             .max(0.0)
             .round();
-        if shift != self.shift {
-            self.shift = shift;
-            let to = v3(-shift, self.query_y);
+        let query = &self.query.visual;
+        let to = v3(-shift, self.query_y);
+        if !glide {
+            Animator::stop(query, &["Offset"]);
+            query.SetOffset(to)?;
+        } else if shift != self.shift {
             let ease = &anim.decelerate;
-            anim.vector3(&self.query.visual, "Offset", to, CARET_GLIDE_MS, 0, ease)?;
+            anim.vector3(query, "Offset", to, CARET_GLIDE_MS, 0, ease)?;
         }
+        self.shift = shift;
         if let Some((from, to)) = span {
             let (from, to) = ((from * s).round(), (to * s).round());
             Animator::stop(&self.selection, &["Offset"]);
@@ -440,14 +553,13 @@ impl SearchBox {
         self.selection
             .SetOpacity(if selected { 1.0 } else { 0.0 })?;
         let to = v3((x - shift).round(), self.caret_y);
-        anim.vector3(
-            &self.caret,
-            "Offset",
-            to,
-            CARET_GLIDE_MS,
-            0,
-            &anim.decelerate,
-        )?;
+        if glide {
+            let ease = &anim.decelerate;
+            anim.vector3(&self.caret, "Offset", to, CARET_GLIDE_MS, 0, ease)?;
+        } else {
+            Animator::stop(&self.caret, &["Offset"]);
+            self.caret.SetOffset(to)?;
+        }
         // Held back while the heading's on its way into the field.
         let hold = std::mem::take(&mut self.caret_hold);
         if selected {
@@ -457,13 +569,15 @@ impl SearchBox {
             self.blink(anim, hold)?;
         }
 
-        let empty = text.is_empty();
-        if empty != self.empty {
-            self.empty = empty;
-            let to = if empty { 1.0 } else { 0.0 };
-            let ph = &self.placeholder.visual;
-            anim.scalar(ph, "Opacity", to, PLACEHOLDER_MS, 0, &anim.decelerate)?;
+        let ph = &self.placeholder.visual;
+        let opacity = if empty { 1.0 } else { 0.0 };
+        if !glide {
+            Animator::stop(ph, &["Opacity"]);
+            ph.SetOpacity(opacity)?;
+        } else if empty != self.empty {
+            anim.scalar(ph, "Opacity", opacity, PLACEHOLDER_MS, 0, &anim.decelerate)?;
         }
+        self.empty = empty;
         Ok(())
     }
 
@@ -480,7 +594,32 @@ impl SearchBox {
         items: &[(&str, Option<&str>, usize, Option<&str>)],
         note: Option<&str>,
     ) -> Result<f32> {
+        let owned = |s: &str| s.to_owned();
+        self.items = items
+            .iter()
+            .map(|(word, base, typed, badge)| {
+                (owned(word), base.map(owned), *typed, badge.map(owned))
+            })
+            .collect();
+        self.note_text = note.map(owned);
+        let shown = self.show_rows(renderer, anim, theme, true)?;
+        self.select(anim, None)?;
+        Ok(self.height(shown))
+    }
+
+    /// Shows the suggestions, or else the note in their place. With
+    /// `glide`, new rows slide in, rows no longer needed fade, and the
+    /// footer glides to its new place; otherwise each is put where it rests
+    /// at once. Returns how many rows' room they take.
+    fn show_rows(
+        &mut self,
+        renderer: &Renderer,
+        anim: &Animator,
+        theme: &Theme,
+        glide: bool,
+    ) -> Result<usize> {
         let s = self.scale;
+        let (items, note) = (&self.items, self.note_text.as_deref());
         let count = items.len().min(self.rows.len());
         let x = self.field_at.X + (TEXT_X * s).round();
         let room = self.field_size.X - (TEXT_X + TEXT_PAD_RIGHT) * s;
@@ -494,7 +633,11 @@ impl SearchBox {
                 let size = self.note.show(renderer, &layout, s, theme)?;
                 let rest = v3(x, ((row_h - size.Y) / 2.0).round());
                 Animator::stop(v, &["Offset"]);
-                if was_noted {
+                if !glide {
+                    Animator::stop(v, &["Opacity"]);
+                    v.SetOpacity(1.0)?;
+                    v.SetOffset(rest)?;
+                } else if was_noted {
                     v.SetOffset(rest)?;
                 } else {
                     // Like a row: a short slide down from under the field.
@@ -505,6 +648,10 @@ impl SearchBox {
                     anim.vector3(v, "Offset", rest, ROW_MS, 0, &anim.decelerate)?;
                 }
             }
+            None if !glide => {
+                Animator::stop(v, &["Opacity"]);
+                v.SetOpacity(0.0)?;
+            }
             None if was_noted => {
                 anim.scalar(v, "Opacity", 0.0, LEAVE_MS, 0, &anim.accelerate)?;
             }
@@ -513,17 +660,25 @@ impl SearchBox {
         for (i, row) in self.rows.iter().enumerate() {
             let v = &row.visual;
             let Some((word, base, typed, badge)) = items.get(i).filter(|_| i < count) else {
-                if i < self.count {
+                if !glide {
+                    Animator::stop(v, &["Opacity"]);
+                    v.SetOpacity(0.0)?;
+                } else if i < self.count {
                     anim.scalar(v, "Opacity", 0.0, LEAVE_MS, 0, &anim.accelerate)?;
                 }
                 continue;
             };
-            let layout = renderer.layout_suggestion(word, *typed, *base, *badge, room / s)?;
+            let (base, badge) = (base.as_deref(), badge.as_deref());
+            let layout = renderer.layout_suggestion(word, *typed, base, badge, room / s)?;
             let size = row.show(renderer, &layout, s, theme)?;
             let rest = v3(x, i as f32 * row_h + ((row_h - size.Y) / 2.0).round());
             self.row_rest[i] = rest;
             Animator::stop(v, &["Offset"]);
-            if i < self.count {
+            if !glide {
+                Animator::stop(v, &["Opacity"]);
+                v.SetOpacity(1.0)?;
+            }
+            if !glide || i < self.count {
                 v.SetOffset(rest)?;
                 continue;
             }
@@ -537,14 +692,13 @@ impl SearchBox {
         }
         // The note takes a row's room.
         let shown = count.max(self.noted as usize);
-        if shown != self.count.max(was_noted as usize) {
+        if glide && shown != self.count.max(was_noted as usize) {
             let to = v3(self.field_at.X, self.footer_y(shown));
             let footer = &self.footer.visual;
             anim.vector3(footer, "Offset", to, RESIZE_MS, 0, &anim.decelerate)?;
         }
         self.count = count;
-        self.select(anim, None)?;
-        Ok(self.height(shown))
+        Ok(shown)
     }
 
     /// How many suggestions it shows.
@@ -618,6 +772,7 @@ impl SearchBox {
         title: &str,
     ) -> Result<()> {
         let s = self.scale;
+        title.clone_into(&mut self.heading);
         // The heading on show becomes the old one.
         std::mem::swap(&mut self.title, &mut self.old_title);
         let width = CARD_W - 2.0 * PAD_X - TITLE_ROOM;
@@ -756,6 +911,11 @@ impl SearchBox {
         (self.footer_y(count) + self.footer_h + PAD_BOTTOM * self.scale).ceil()
     }
 
+    /// Where the highlight rests on `row`, in the list's pixels.
+    fn highlight_at(&self, row: usize) -> Vector3 {
+        v3(self.field_at.X, row as f32 * (ROW_H * self.scale).round())
+    }
+
     /// Moves the highlight to `row`: it glides from row to row, and fades
     /// in where it's wanted rather than sliding from where it last was.
     fn select(&mut self, anim: &Animator, row: Option<usize>) -> Result<()> {
@@ -768,7 +928,7 @@ impl SearchBox {
         let Some(row) = row else {
             return anim.scalar(visual, "Opacity", 0.0, 120, 0, &anim.accelerate);
         };
-        let to = v3(self.field_at.X, row as f32 * (ROW_H * self.scale).round());
+        let to = self.highlight_at(row);
         if was_selected {
             anim.vector3(visual, "Offset", to, HIGHLIGHT_MOVE_MS, 0, &anim.decelerate)?;
         } else {

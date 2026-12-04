@@ -205,6 +205,9 @@ pub struct Popup {
     /// coming in afresh: the languages under the search box's field, on
     /// their way to the same under a translation's heading, or back.
     body_glides: bool,
+    /// The languages under the search box's field, if it shows them, to
+    /// draw them again from.
+    search_languages: Option<search::TypedLanguages>,
     scroller: Scroller,
     /// Where the pointer last was on the window, in window pixels.
     pointer: Option<(i32, i32)>,
@@ -452,6 +455,7 @@ impl Popup {
             header_key: Default::default(),
             body_h: 0.0,
             body_glides: false,
+            search_languages: None,
             scroller: Scroller::default(),
             pointer: None,
             selecting: None,
@@ -832,41 +836,33 @@ impl Popup {
     /// Draws the card at the scale of the monitor it's on, in place: it may
     /// have been zoomed, or dragged to a monitor with another scale.
     fn rescale(&mut self) -> Result<()> {
-        if !self.visible {
+        if !self.visible || (self.shown.is_none() && !self.search.active) {
             return Ok(());
         }
-        let Some(shown) = self.shown.take() else {
-            return Ok(());
-        };
         let r = self.card_rect();
         let center = win::centre(r);
         let (work, scale) = monitor_at(center);
         let old = self.scale;
         self.scale = zoomed(work, scale, self.zoom);
-        if self.scale != old {
-            self.window = rescaled(self.window, self.grow_up, old, self.scale, work);
-            let w = &self.window;
-            unsafe {
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    None,
-                    w.left,
-                    w.top,
-                    w.right - w.left,
-                    w.bottom - w.top,
-                    SWP_NOACTIVATE | SWP_NOZORDER,
-                );
-            }
-            self.scroller.at *= self.scale / old;
-            let drawn = self
-                .apply_theme()
-                .and_then(|()| self.draw_content(&shown, Transition::Rescale, None));
-            // Kept even so, for the card to be drawn again once it can be.
-            self.shown = Some(shown);
-            return drawn;
+        if self.scale == old {
+            return Ok(());
         }
-        self.shown = Some(shown);
-        Ok(())
+        self.window = rescaled(self.window, self.grow_up, old, self.scale, work);
+        let w = &self.window;
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                w.left,
+                w.top,
+                w.right - w.left,
+                w.bottom - w.top,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+        self.scroller.at *= self.scale / old;
+        self.apply_theme()?;
+        self.draw_again()
     }
 
     /// Draws the card in `theme` from now on, and what it shows again in it.
@@ -886,15 +882,25 @@ impl Popup {
 
     fn redraw(&mut self) -> Result<()> {
         self.apply_theme()?;
-        if let Some(shown) = self.shown.take() {
-            let drawn = match self.visible {
-                true => self.draw_content(&shown, Transition::Rescale, None),
-                false => Ok(()),
-            };
-            self.shown = Some(shown);
-            drawn?;
+        match self.visible {
+            true => self.draw_again(),
+            false => Ok(()),
         }
-        Ok(())
+    }
+
+    /// Draws what the card shows again, in place: the search box, or else
+    /// the content last shown.
+    fn draw_again(&mut self) -> Result<()> {
+        if self.search.active {
+            return self.redraw_search();
+        }
+        let Some(shown) = self.shown.take() else {
+            return Ok(());
+        };
+        let drawn = self.draw_content(&shown, Transition::Rescale, None);
+        // Kept even so, for the card to be drawn again once it can be.
+        self.shown = Some(shown);
+        drawn
     }
 
     /// The window was dragged somewhere else, maybe to a monitor with

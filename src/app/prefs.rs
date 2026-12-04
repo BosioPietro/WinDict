@@ -428,6 +428,10 @@ impl App {
         if let Some(intro) = self.intro.as_mut() {
             let _ = intro.recover();
         }
+        // The menu's surfaces were on the GPU that went away: one that's
+        // open closes, and it's made afresh, on the new one, when next opened.
+        self.dismiss_menu();
+        self.menu = None;
         self.each_card(|app| {
             if let Some(popup) = app.card.popup.as_mut() {
                 let _ = popup.recover();

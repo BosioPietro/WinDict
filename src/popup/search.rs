@@ -5,6 +5,53 @@ use crate::config::Shortcut;
 use crate::ocr;
 use crate::render::{Picker, Side, LANGUAGES_TOP, QUERY_SIZE};
 
+/// The languages shown under the search box's field, and the list open
+/// under one of them, kept to draw them again from.
+pub(super) struct TypedLanguages {
+    from: String,
+    to: String,
+    picker: Option<(Side, OwnedPicker)>,
+}
+
+/// A [`Picker`] of its own.
+struct OwnedPicker {
+    query: String,
+    caret: u32,
+    matches: Vec<&'static str>,
+    highlight: Option<usize>,
+    rows: usize,
+}
+
+impl TypedLanguages {
+    fn new(from: &str, to: &str, picker: Option<(Side, &Picker)>) -> TypedLanguages {
+        let picker = picker.map(|(side, p)| {
+            let owned = OwnedPicker {
+                query: p.query.to_owned(),
+                caret: p.caret,
+                matches: p.matches.to_vec(),
+                highlight: p.highlight,
+                rows: p.rows,
+            };
+            (side, owned)
+        });
+        let (from, to) = (from.to_owned(), to.to_owned());
+        TypedLanguages { from, to, picker }
+    }
+
+    fn picker(&self) -> Option<(Side, Picker<'_>)> {
+        self.picker.as_ref().map(|(side, p)| {
+            let picker = Picker {
+                query: &p.query,
+                caret: p.caret,
+                matches: &p.matches,
+                highlight: p.highlight,
+                rows: p.rows,
+            };
+            (*side, picker)
+        })
+    }
+}
+
 impl Popup {
     /// Shows the search box under `title`, for what the `purpose` shortcut
     /// does. An open card turns into it in place; otherwise a new one
@@ -90,6 +137,7 @@ impl Popup {
         to: &str,
         picker: Option<(Side, &Picker)>,
     ) -> Result<()> {
+        self.search_languages = Some(TypedLanguages::new(from, to, picker));
         let s = self.scale;
         let content_w = CARD_W - 2.0 * PAD_X;
         let layout = self
@@ -126,6 +174,34 @@ impl Popup {
         let h = self.search.make_room(&self.anim, size.Y.ceil())?;
         self.resize(h, true)?;
         self.update_scroll_chrome(false)?;
+        self.sync_swap()
+    }
+
+    /// Draws the search box again as it is, at once, with what's typed in
+    /// it, its suggestions and the languages under it: the colors changed,
+    /// the GPU was lost, or the card is drawn at another scale.
+    pub(super) fn redraw_search(&mut self) -> Result<()> {
+        let s = self.scale;
+        let (renderer, anim, theme) = (&self.renderer, &self.anim, &self.theme);
+        let h = self.search.redraw(renderer, anim, theme, s)?;
+        let top = ((PAD_TOP + (self.search.title_line() - BACK_SIZE) / 2.0) * s).round();
+        self.scan.place(top, s)?;
+        match self.search_languages.take() {
+            Some(languages) => {
+                let picker = languages.picker();
+                let open = picker.as_ref().map(|(side, p)| (*side, p));
+                self.set_search_languages(&languages.from, &languages.to, open)?;
+                // Where they rest now, rather than gliding there.
+                self.search.settle_footer()?;
+                self.resize(self.card_h, false)?;
+            }
+            None => {
+                (self.header_h, self.body_h) = (h, 0.0);
+                self.resize(h, false)?;
+            }
+        }
+        self.update_scroll_chrome(false)?;
+        self.sync_tooltip();
         self.sync_swap()
     }
 
@@ -217,6 +293,7 @@ impl Popup {
         self.content.set_links(Vec::new());
         self.selecting = None;
         self.shown = None;
+        self.search_languages = None;
         // The box is the card now: a screen reader hears what it's for.
         self.reader.show(title, Some(title.to_owned()));
         let delay = if in_place { MAKE_WAY_MS } else { 0 };
