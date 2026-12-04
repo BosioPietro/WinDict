@@ -77,3 +77,70 @@ fn names_this_copy(command: &str) -> bool {
 fn registered() -> Option<String> {
     win::reg_string(HKEY_CURRENT_USER, RUN_KEY, VALUE)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A WinDict executable named `name` in the folder this test runs from,
+    /// as a Run entry from a download would name it.
+    fn beside_me(name: &str) -> String {
+        let exe = std::env::current_exe().unwrap();
+        exe.parent().unwrap().join(name).display().to_string()
+    }
+
+    /// The tests read the Run entry as a downloaded copy does; the
+    /// installed copy only ever answers to its own launcher.
+    fn downloaded() -> bool {
+        installed::dir().is_none()
+    }
+
+    #[test]
+    fn names_this_copy_with_or_without_quotes() {
+        if !downloaded() {
+            return;
+        }
+        let path = beside_me("WinDict.exe");
+        assert!(names_this_copy(&path));
+        assert!(names_this_copy(&format!("\"{path}\"")));
+        assert!(names_this_copy(&format!("  \"{path}\"  ")));
+    }
+
+    #[test]
+    fn names_this_copy_as_windows_reads_paths() {
+        if !downloaded() {
+            return;
+        }
+        let path = beside_me("WinDict.exe");
+        assert!(names_this_copy(&path.to_uppercase()));
+        assert!(names_this_copy(&path.to_lowercase()));
+        assert!(names_this_copy(&path.replace('\\', "/")));
+        // Any version of it in the same folder is this copy, updated.
+        assert!(names_this_copy(&format!(
+            "\"{}\"",
+            beside_me("WinDict-0.39.0.exe")
+        )));
+        assert!(names_this_copy(&beside_me("windict-uiaccess.EXE")));
+    }
+
+    #[test]
+    fn names_this_copy_not_elsewhere_or_otherwise() {
+        if !downloaded() {
+            return;
+        }
+        // Another folder: another copy.
+        let exe = std::env::current_exe().unwrap();
+        let elsewhere = exe.parent().unwrap().join("other").join("WinDict.exe");
+        assert!(!names_this_copy(&elsewhere.display().to_string()));
+        assert!(!names_this_copy(r#""C:\Somewhere Else\WinDict.exe""#));
+        // Not WinDict.
+        assert!(!names_this_copy(&beside_me("Notepad.exe")));
+        assert!(!names_this_copy(&beside_me("WinDict.txt")));
+        // WinDict never writes arguments, so an entry with them isn't its.
+        assert!(!names_this_copy(&format!(
+            "\"{}\" --quiet",
+            beside_me("WinDict.exe")
+        )));
+        assert!(!names_this_copy(""));
+    }
+}

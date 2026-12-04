@@ -22,15 +22,7 @@ impl App {
     /// those in use, and those whose dictionaries are being downloaded to
     /// be, in the settings' order.
     pub(super) fn chosen_languages(&self) -> Vec<LangCode> {
-        let mut languages = self.config.languages.clone();
-        for installing in self.installing.iter().filter(|i| i.wanted && !i.quiet) {
-            let language = installing.download.language;
-            if !languages.iter().any(|l| l == language) {
-                languages.push(language.into());
-            }
-        }
-        languages.sort_by_key(|l| dicts::rank(l));
-        languages
+        chosen_languages(&self.config.languages, &self.installing)
     }
 
     /// Opens the settings window, or brings it back to the front.
@@ -471,5 +463,85 @@ impl App {
                 popup.relanguage();
             }
         });
+    }
+}
+
+/// The languages `languages` and the dictionaries being downloaded for the
+/// settings make, each once, in the settings' order.
+fn chosen_languages(languages: &[LangCode], installing: &[Installing]) -> Vec<LangCode> {
+    let mut languages = languages.to_vec();
+    for installing in installing.iter().filter(|i| i.wanted && !i.quiet) {
+        let language = installing.download.language;
+        if !languages.iter().any(|l| l == language) {
+            languages.push(language.into());
+        }
+    }
+    languages.sort_by_key(|l| dicts::rank(l));
+    languages
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn installing(language: &str, wanted: bool, quiet: bool) -> Installing {
+        let download = dicts::DOWNLOADS
+            .iter()
+            .find(|d| d.language == language)
+            .expect("a downloadable language");
+        Installing {
+            download,
+            quiet,
+            wanted,
+        }
+    }
+
+    fn codes(languages: &[LangCode]) -> Vec<&str> {
+        languages.iter().map(LangCode::as_str).collect()
+    }
+
+    #[test]
+    fn chosen_languages_follow_the_settings_order() {
+        let languages: Vec<LangCode> = vec!["de".into(), "en".into(), "it".into()];
+        assert_eq!(
+            codes(&chosen_languages(&languages, &[])),
+            ["en", "it", "de"]
+        );
+        // Codes WinDict doesn't know come last, as they were.
+        let languages: Vec<LangCode> = vec!["zz".into(), "fr".into(), "yy".into()];
+        assert_eq!(
+            codes(&chosen_languages(&languages, &[])),
+            ["fr", "zz", "yy"]
+        );
+    }
+
+    #[test]
+    fn chosen_languages_tick_those_being_downloaded_once() {
+        let languages: Vec<LangCode> = vec!["en".into(), "de".into()];
+        let installing = [installing("de", true, false), installing("it", true, false)];
+        assert_eq!(
+            codes(&chosen_languages(&languages, &installing)),
+            ["en", "it", "de"]
+        );
+    }
+
+    #[test]
+    fn chosen_languages_leave_out_quiet_and_unwanted_downloads() {
+        let languages: Vec<LangCode> = vec!["en".into()];
+        let installing = [
+            installing("it", false, false),
+            installing("es", true, true),
+            installing("fr", true, false),
+        ];
+        assert_eq!(
+            codes(&chosen_languages(&languages, &installing)),
+            ["en", "fr"]
+        );
+        // One unticked keeps the language only if the settings have it.
+        let languages: Vec<LangCode> = vec!["en".into(), "it".into()];
+        assert_eq!(
+            codes(&chosen_languages(&languages, &installing[..1])),
+            ["en", "it"]
+        );
     }
 }

@@ -1500,3 +1500,67 @@ fn trim_working_set() {
         let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn same_keys_reads_shortcuts_as_keys() {
+        assert!(same_keys("Ctrl+Alt+D", "Ctrl+Alt+D"));
+        assert!(same_keys("ctrl+alt+d", "Alt + Ctrl + D"));
+        assert!(!same_keys("Ctrl+Alt+D", "Ctrl+Alt+E"));
+        assert!(!same_keys("Ctrl+Alt+D", "Ctrl+Shift+D"));
+        // Nonsense is no shortcut, so it clashes with nothing, itself included.
+        assert!(!same_keys("Ctrl+Foo", "Ctrl+Foo"));
+        assert!(!same_keys("", ""));
+        assert!(!same_keys("Ctrl+Alt+D", "Ctrl+Alt+Foo"));
+    }
+
+    #[test]
+    fn usable_anchor_wants_a_line_on_a_screen() {
+        assert_eq!(usable_anchor(None), None);
+        // No width, or less.
+        assert_eq!(usable_anchor(Some(rect(10, 10, 10, 30))), None);
+        assert_eq!(usable_anchor(Some(rect(20, 10, 10, 30))), None);
+        // No height, or far too much.
+        assert_eq!(usable_anchor(Some(rect(10, 10, 50, 10))), None);
+        assert_eq!(usable_anchor(Some(rect(10, 0, 50, 100_000))), None);
+        // Line sized, but nowhere near a screen.
+        let far = rect(i32::MIN, i32::MIN, i32::MIN + 40, i32::MIN + 20);
+        assert_eq!(usable_anchor(Some(far)), None);
+    }
+
+    #[test]
+    fn usable_anchor_keeps_a_line_on_the_primary_screen() {
+        // The primary monitor's top left corner is always (0, 0).
+        let line = rect(0, 0, 40, 18);
+        let on_screen = unsafe { GetSystemMetrics(SM_CMONITORS) } > 0;
+        if on_screen {
+            assert_eq!(usable_anchor(Some(line)), Some(line));
+        }
+    }
+
+    #[test]
+    fn capture_flags_follow_the_selection_setting() {
+        let mut config = Config::default();
+        config.selection = SelectionMode::Automatic;
+        assert_eq!(capture_flags(&config), CAPTURE_UI_AUTOMATION);
+        config.selection = SelectionMode::Direct;
+        assert_eq!(
+            capture_flags(&config),
+            CAPTURE_UI_AUTOMATION | CAPTURE_SKIP_CLIPBOARD
+        );
+        config.selection = SelectionMode::Clipboard;
+        assert_eq!(capture_flags(&config), 0);
+    }
+}

@@ -51,6 +51,8 @@ jobs:
       - run: cargo test --locked
       - run: cargo test --locked --release
       - run: cargo test --locked --release --features uiaccess
+      # The scripts in tools/ that build the dictionaries and check the executables.
+      - run: python -m unittest discover -s tools
       - run: cargo build --locked --release
       # The ARM build can only be built here, not run: the tests above
       # stand for it.

@@ -540,6 +540,7 @@ impl Card {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dictionary;
 
     #[test]
     fn starts_over_without_the_article() {
@@ -569,5 +570,123 @@ mod tests {
         card.start_over();
         assert!(card.reading.is_none() && card.definition.is_none());
         assert!(card.current.is_none() && card.history.is_empty());
+    }
+
+    fn pair(from: &str, to: &str) -> LanguagePair {
+        LanguagePair::new(from.into(), to.into())
+    }
+
+    fn open(pair: &LanguagePair) -> Option<Side> {
+        pair.picking.as_ref().map(|p| p.on)
+    }
+
+    #[test]
+    fn toggle_opens_shuts_and_moves_the_list() {
+        let mut pair = pair("en", "it");
+        assert!(pair.toggle(Side::From));
+        assert_eq!(open(&pair), Some(Side::From));
+        // The other side's box moves it there.
+        assert!(pair.toggle(Side::To));
+        assert_eq!(open(&pair), Some(Side::To));
+        // The same box shuts it.
+        assert!(!pair.toggle(Side::To));
+        assert_eq!(open(&pair), None);
+        assert_eq!((&*pair.from, &*pair.to), ("en", "it"));
+    }
+
+    #[test]
+    fn swap_turns_the_languages_round_and_shuts_the_list() {
+        let mut pair = pair("en", "it");
+        pair.toggle(Side::To);
+        pair.swap();
+        assert_eq!((&*pair.from, &*pair.to), ("it", "en"));
+        assert_eq!(open(&pair), None);
+    }
+
+    #[test]
+    fn pick_sets_the_side_the_list_is_open_on() {
+        let mut pair = pair("en", "it");
+        // No list open, nothing to pick for.
+        assert_eq!(pair.pick("de".into()), None);
+        pair.toggle(Side::To);
+        assert_eq!(pair.pick("de".into()), Some((Side::To, true)));
+        assert_eq!((&*pair.from, &*pair.to), ("en", "de"));
+        assert_eq!(open(&pair), None);
+        // The language it has already changes nothing.
+        pair.toggle(Side::From);
+        assert_eq!(pair.pick("en".into()), Some((Side::From, false)));
+        assert_eq!((&*pair.from, &*pair.to), ("en", "de"));
+        assert_eq!(open(&pair), None);
+    }
+
+    #[test]
+    fn pick_of_the_other_language_swaps_them() {
+        let mut pair = pair("en", "it");
+        pair.toggle(Side::From);
+        assert_eq!(pair.pick("it".into()), Some((Side::From, true)));
+        assert_eq!((&*pair.from, &*pair.to), ("it", "en"));
+        pair.toggle(Side::To);
+        assert_eq!(pair.pick("it".into()), Some((Side::To, true)));
+        assert_eq!((&*pair.from, &*pair.to), ("en", "it"));
+    }
+
+    fn definition(word: &str, language: &str, senses: &[&str]) -> Definition {
+        Definition {
+            word: word.into(),
+            language: language.into(),
+            phonetic: None,
+            meanings: if senses.is_empty() {
+                Vec::new()
+            } else {
+                vec![dictionary::Meaning {
+                    part_of_speech: "noun".into(),
+                    senses: senses
+                        .iter()
+                        .map(|s| dictionary::Sense {
+                            text: (*s).into(),
+                            example: None,
+                        })
+                        .collect(),
+                    synonyms: Vec::new(),
+                    antonyms: Vec::new(),
+                }]
+            },
+            note: None,
+            sources: Vec::new(),
+            others: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn translatable_takes_each_languages_first_sense() {
+        let mut def = definition("gift", "en", &["a present", "a talent"]);
+        def.others = vec![
+            definition("Gift", "de", &["poison"]),
+            definition("gift", "sv", &[]),
+        ];
+        let about = Translatable::of(&def);
+        assert_eq!(about.word, "gift");
+        let senses: Vec<(&str, Option<&str>)> = about
+            .senses
+            .iter()
+            .map(|(l, s)| (l.as_str(), s.as_deref()))
+            .collect();
+        assert_eq!(
+            senses,
+            [
+                ("en", Some("a present")),
+                ("de", Some("poison")),
+                ("sv", None)
+            ]
+        );
+    }
+
+    #[test]
+    fn translatable_of_a_meaning_without_senses() {
+        let mut def = definition("word", "en", &["x"]);
+        def.meanings[0].senses.clear();
+        let about = Translatable::of(&def);
+        assert_eq!(about.senses.len(), 1);
+        assert_eq!(about.senses[0].1, None);
     }
 }
