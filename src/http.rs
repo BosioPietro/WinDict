@@ -5,6 +5,7 @@
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Networking::Connectivity::{NetworkConnectivityLevel, NetworkInformation};
@@ -18,6 +19,44 @@ const TIMEOUTS_MS: [i32; 4] = [4000, 4000, 4000, 8000];
 /// Responses are read this much at a time, and given up on past `MAX_BODY`.
 const CHUNK: usize = 16 * 1024;
 const MAX_BODY: usize = 4 * 1024 * 1024;
+
+/// How long a request may take in all, on top of `TIMEOUTS_MS`, which only
+/// bound each step: a server trickling bytes in never trips those.
+#[derive(Clone, Copy, Debug)]
+enum Limit {
+    /// The whole request, for small API calls.
+    Total(Duration),
+    /// `grace`, plus whatever it takes to get what has come so far at
+    /// `bytes_per_sec`: big downloads may take long, but must keep moving.
+    Rate { grace: Duration, bytes_per_sec: u64 },
+}
+
+/// `get` reads at most `MAX_BODY`, so it gets a fixed time.
+const GET_LIMIT: Limit = Limit::Total(Duration::from_secs(30));
+/// `fetch` serves dictionaries of 100 MB and more, which a slow line may
+/// need many minutes for: it only has to average 8 KB/s, about a 64 kbit/s
+/// line, after a minute's start.
+const FETCH_LIMIT: Limit = Limit::Rate {
+    grace: Duration::from_secs(60),
+    bytes_per_sec: 8 * 1024,
+};
+
+impl Limit {
+    /// Whether a request `elapsed` into it, with `received` bytes of body so
+    /// far, has run out of time.
+    fn exceeded(self, elapsed: Duration, received: u64) -> bool {
+        let allowed = match self {
+            Limit::Total(total) => total,
+            Limit::Rate {
+                grace,
+                bytes_per_sec,
+            } => grace.saturating_add(Duration::from_secs_f64(
+                received as f64 / bytes_per_sec.max(1) as f64,
+            )),
+        };
+        elapsed > allowed
+    }
+}
 
 /// A WinHTTP handle that is closed on drop.
 struct Handle(*mut c_void);
@@ -54,6 +93,13 @@ fn session() -> Result<&'static Handle, String> {
         if !h.is_null() {
             let [resolve, connect, send, receive] = TIMEOUTS_MS;
             let _ = WinHttpSetTimeouts(h, resolve, connect, send, receive);
+            // Asks for gzip or deflate, and undoes it if a server uses it:
+            // pages shrink several times. Bodies sent as they are, such as
+            // release downloads, pass through untouched. Windows 8.1 and
+            // later; without it, bodies just come in whole.
+            let flags = (WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE)
+                .to_ne_bytes();
+            let _ = WinHttpSetOption(Some(h), WINHTTP_OPTION_DECOMPRESSION, Some(&flags));
         }
         Handle(h)
     });
@@ -74,7 +120,7 @@ pub fn offline() -> bool {
 /// Performs `GET https://{host}{path}` and returns the status code and body.
 pub fn get(host: &str, path: &str) -> Result<(u32, Vec<u8>), String> {
     let mut body = Vec::new();
-    let status = fetch(host, path, |chunk| {
+    let status = request(host, path, GET_LIMIT, |chunk| {
         body.extend_from_slice(chunk);
         if body.len() > MAX_BODY {
             return Err(tr().response_too_large.into());
@@ -86,12 +132,24 @@ pub fn get(host: &str, path: &str) -> Result<(u32, Vec<u8>), String> {
 
 /// Performs `GET https://{host}{path}`, following redirects, and hands the
 /// body to `sink` as it arrives, which can stop it with an error. Returns
-/// the status code.
+/// the status code. Meant for big downloads: it may take long, so long as
+/// the body keeps coming at a fair pace.
 pub fn fetch(
     host: &str,
     path: &str,
+    sink: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<u32, String> {
+    request(host, path, FETCH_LIMIT, sink)
+}
+
+/// `fetch`, given up on once past `limit`.
+fn request(
+    host: &str,
+    path: &str,
+    limit: Limit,
     mut sink: impl FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<u32, String> {
+    let start = Instant::now();
     let unreachable = || tr().network_unavailable.to_string();
     let session = session()?;
     let connect = Handle(unsafe {
@@ -139,7 +197,13 @@ pub fn fetch(
     .map_err(|_| unreachable())?;
 
     let mut chunk = vec![0u8; CHUNK];
+    let mut received = 0u64;
     loop {
+        // Checked between reads, each bounded by the receive timeout, so a
+        // request ends at most that much past its limit.
+        if limit.exceeded(start.elapsed(), received) {
+            return Err(unreachable());
+        }
         let mut read = 0u32;
         // SAFETY: WinHTTP writes at most `chunk.len()` bytes, and says how
         // many in `read`.
@@ -155,7 +219,63 @@ pub fn fetch(
         if read == 0 {
             break;
         }
+        received += u64::from(read);
         sink(&chunk[..read as usize])?;
     }
     Ok(status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const fn secs(s: u64) -> Duration {
+        Duration::from_secs(s)
+    }
+
+    #[test]
+    fn total_limit_ignores_how_much_came() {
+        let limit = Limit::Total(secs(30));
+        assert!(!limit.exceeded(secs(30), 0));
+        assert!(limit.exceeded(secs(31), 0));
+        assert!(limit.exceeded(secs(31), u64::MAX));
+    }
+
+    #[test]
+    fn rate_limit_grows_with_what_came() {
+        let limit = Limit::Rate {
+            grace: secs(60),
+            bytes_per_sec: 1000,
+        };
+        assert!(!limit.exceeded(secs(60), 0));
+        assert!(limit.exceeded(secs(61), 0));
+        // 120 s in, 60 s of grace plus 60 000 bytes at 1000 B/s.
+        assert!(!limit.exceeded(secs(120), 60_000));
+        assert!(limit.exceeded(secs(121), 60_000));
+    }
+
+    #[test]
+    fn fetch_limit_lets_a_slow_line_finish_a_big_dictionary() {
+        // 150 MB at 16 KB/s, twice the floor, takes about 2 hours 40 minutes.
+        let size = 150 * 1024 * 1024u64;
+        let elapsed = Duration::from_secs(size / (16 * 1024));
+        assert!(!FETCH_LIMIT.exceeded(elapsed, size));
+        // A server trickling 1 KB/s is cut off.
+        assert!(FETCH_LIMIT.exceeded(secs(600), 600 * 1024));
+    }
+
+    #[test]
+    fn get_limit_is_fixed() {
+        assert!(!GET_LIMIT.exceeded(secs(10), MAX_BODY as u64));
+        assert!(GET_LIMIT.exceeded(secs(31), 0));
+    }
+
+    #[test]
+    fn rate_limit_with_zero_rate_does_not_panic() {
+        let limit = Limit::Rate {
+            grace: secs(1),
+            bytes_per_sec: 0,
+        };
+        assert!(!limit.exceeded(secs(1), 0));
+    }
 }
