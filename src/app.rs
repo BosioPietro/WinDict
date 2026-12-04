@@ -27,13 +27,15 @@ mod updating;
 mod zooming;
 
 use std::cell::{Cell, RefCell};
+use std::os::windows::io::AsRawHandle;
 use std::rc::Rc;
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::thread::JoinHandle;
 
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThreadId, SetProcessWorkingSetSize,
+    GetCurrentProcess, GetCurrentThreadId, SetProcessWorkingSetSize, WaitForSingleObject,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -121,6 +123,11 @@ const WM_APP_CLOSE_INTRO: u32 = WM_APP + 14;
 const WM_APP_TASK: u32 = WM_APP + 15;
 /// From the window an area of the screen is picked in, to read text from.
 const WM_APP_SNIPPED: u32 = WM_APP + 16;
+/// Paste what [`CaptureThread::paste`] sent: posted to the capture thread,
+/// only to wake it, as the text goes through a channel.
+const WM_APP_PASTE: u32 = WM_APP + 17;
+/// How long quitting waits for the capture thread to put the clipboard back.
+const CAPTURE_STOP_MS: u32 = 3000;
 
 const HOTKEY_LOOKUP: i32 = 1;
 const HOTKEY_ESCAPE: i32 = 2;
@@ -401,7 +408,7 @@ pub struct App {
     /// The press on the tray icon that closed the menu; its release mustn't reopen it.
     swallow_tray_release: bool,
     tray: Tray,
-    capture_thread: u32,
+    capture: CaptureThread,
     /// What the capture and lookup threads sent, and how they send it.
     inbox: Receiver<Event>,
     events: Events,
@@ -500,6 +507,7 @@ pub fn run(
     APP.with(|a| {
         if let Some(mut app) = a.borrow_mut().take() {
             app.tray.remove();
+            app.capture.stop();
         }
     });
     Ok(())
@@ -574,15 +582,50 @@ unsafe fn register_classes(instance: HINSTANCE) -> windows::core::Result<()> {
     Ok(())
 }
 
-/// Starts the thread that captures selections, and returns its id.
+/// The thread that captures selections and pastes over them.
 ///
 /// Selection capture runs on its own thread: it sleeps while waiting
 /// for keys to be released and for the clipboard to change. That
 /// thread also owns the clipboard after a restore, so it must pump
-/// messages (other apps send WM_DESTROYCLIPBOARD to the owner).
-fn spawn_capture_thread(events: Events) -> u32 {
+/// messages (other apps send WM_DESTROYCLIPBOARD to the owner). Pasting
+/// runs there too: what's waited for to put the clipboard back after a
+/// copy or a paste is kept on that thread, and settled only there.
+struct CaptureThread {
+    id: u32,
+    pastes: Sender<String>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl CaptureThread {
+    /// Types `text` over the selection of the window in front, by pasting it.
+    fn paste(&self, text: String) {
+        if self.pastes.send(text).is_ok() {
+            unsafe {
+                let _ = PostThreadMessageW(self.id, WM_APP_PASTE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    /// Ends the thread, once it's put the clipboard back from whatever it
+    /// was still waiting on. A while is waited for it to, and no longer:
+    /// a hung app mustn't keep WinDict from quitting.
+    fn stop(&mut self) {
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
+        unsafe {
+            if PostThreadMessageW(self.id, WM_QUIT, WPARAM(0), LPARAM(0)).is_ok() {
+                let _ = WaitForSingleObject(HANDLE(handle.as_raw_handle()), CAPTURE_STOP_MS);
+            }
+        }
+    }
+}
+
+/// Starts the thread that captures selections.
+fn spawn_capture_thread(events: Events) -> CaptureThread {
     let (ready, thread_id) = channel::<u32>();
-    std::thread::spawn(move || unsafe {
+    let (pastes, to_paste) = channel::<String>();
+    let handle = std::thread::spawn(move || unsafe {
         let capturer = Capturer::new();
         let mut msg = MSG::default();
         // Create the message queue before announcing ourselves.
@@ -597,13 +640,23 @@ fn spawn_capture_thread(events: Events) -> u32 {
                     events.send(Event::Copying(id))
                 });
                 events.send(Event::Captured(Captured { id, selection }));
+            } else if msg.hwnd.is_invalid() && msg.message == WM_APP_PASTE {
+                for text in to_paste.try_iter() {
+                    capturer.paste(&text);
+                }
             } else {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
         }
+        // Quitting: nothing's left to put the clipboard back later.
+        capturer.settle();
     });
-    thread_id.recv().unwrap_or(0)
+    CaptureThread {
+        id: thread_id.recv().unwrap_or(0),
+        pastes,
+        handle: Some(handle),
+    }
 }
 
 /// Runs `f` on the app state. Returns `None`, dropping the event, if the state
@@ -644,7 +697,7 @@ impl App {
             tx,
             hwnd: hwnd.0 as isize,
         };
-        let capture_thread = spawn_capture_thread(events.clone());
+        let capture = spawn_capture_thread(events.clone());
         App {
             config,
             hwnd,
@@ -660,7 +713,7 @@ impl App {
             menu_closed_at: 0,
             swallow_tray_release: false,
             tray,
-            capture_thread,
+            capture,
             inbox,
             events,
             requests: 0,
@@ -900,7 +953,7 @@ impl App {
         self.card.capturing = true;
         unsafe {
             let _ = PostThreadMessageW(
-                self.capture_thread,
+                self.capture.id,
                 WM_APP_CAPTURE,
                 WPARAM(self.card.request as usize),
                 // Sent with every request so "Reload settings" applies them.

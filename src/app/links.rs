@@ -118,7 +118,7 @@ impl App {
         let window = self.card.selected.as_ref().map(|s| s.window);
         self.dismiss();
         if window == Some(unsafe { GetForegroundWindow() }) {
-            selection::paste(self.hwnd, &text);
+            self.capture.paste(text);
         }
     }
 

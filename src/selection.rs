@@ -66,6 +66,8 @@ struct Pasted {
     owner: HWND,
 }
 
+// Both live on the capture thread, which copies, pastes and owns the
+// clipboard after putting it back: see [`Capturer::paste`].
 thread_local! {
     static LATE_COPY_PENDING: RefCell<Option<LateCopy>> = const { RefCell::new(None) };
     static PASTE_PENDING: RefCell<Option<Pasted>> = const { RefCell::new(None) };
@@ -278,6 +280,26 @@ impl Capturer {
         }
     }
 
+    /// Types `text` over the selection of the window in front, by pasting
+    /// it. The clipboard is put back a moment later, unless something else
+    /// was copied meanwhile. Whether it was pasted.
+    ///
+    /// Called on the capture thread, like [`Capturer::capture`]: a copy
+    /// given up on is waited for there, and must be settled before the
+    /// clipboard is saved, or it'd put back what it saved over the paste.
+    pub fn paste(&self, text: &str) -> bool {
+        self.clipboard_owner
+            .as_ref()
+            .is_some_and(|owner| paste(owner.hwnd(), text))
+    }
+
+    /// Puts the clipboard back from a copy given up on and from the last
+    /// paste, now: nothing's left waiting to. For when the app quits.
+    pub fn settle(&self) {
+        settle_late_copy(true);
+        settle_paste();
+    }
+
     fn via_clipboard(&self) -> Option<String> {
         let owner = self.clipboard_owner.as_ref()?.hwnd();
         settle_late_copy(true);
@@ -352,10 +374,8 @@ unsafe extern "system" fn late_copy_timer(_: HWND, _: u32, _: usize, _: u32) {
     settle_late_copy(false);
 }
 
-/// Types `text` over the selection of the window in front, by pasting it.
-/// The clipboard is put back a moment later, unless something else was
-/// copied meanwhile. Whether it was pasted.
-pub fn paste(owner: HWND, text: &str) -> bool {
+/// [`Capturer::paste`], with `owner` opening the clipboard.
+fn paste(owner: HWND, text: &str) -> bool {
     settle_late_copy(true);
     settle_paste();
     release_modifiers();
@@ -873,7 +893,9 @@ unsafe fn exclude_from_history() {
 
 unsafe fn set_data(format: u32, data: &[u8]) {
     unsafe {
-        let Ok(global) = GlobalAlloc(GMEM_MOVEABLE, data.len().max(1)) else {
+        // Zeroed: with no data, the one byte it can't do without isn't
+        // left uninitialized.
+        let Ok(global) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, data.len().max(1)) else {
             return;
         };
         let ptr = GlobalLock(global) as *mut u8;
