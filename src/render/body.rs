@@ -196,20 +196,25 @@ impl Renderer {
         }
         let name = self.text(&dicts::name(&section.language), &self.formats.title, width)?;
         let (w, h) = out.text(name, 0.0, Ink::Primary);
+        let mut bottom = h;
         if !same_word(&section.word, title) {
             let x = w + 8.0;
             let word = self.text(&section.word, &self.formats.body, (width - x).max(1.0))?;
             let (_, word_h, _) = metrics(&word);
+            // Level with the name, or from its top when it wraps, and what
+            // follows goes under whichever is longer.
+            let dy = ((h - word_h) / 2.0).max(0.0);
+            bottom = bottom.max(dy + word_h);
             out.items.push(Item::Text {
                 layout: word,
                 x,
-                y: out.y + (h - word_h) / 2.0,
+                y: out.y + dy,
                 ink: Ink::Secondary,
                 accents: Vec::new(),
                 selectable: true,
             });
         }
-        out.y += h + 10.0;
+        out.y += bottom + 10.0;
         Ok(())
     }
 
@@ -602,12 +607,16 @@ impl Renderer {
         let chevron_at = out.items.len();
         out.glyph(chevron, chevron_x, centred(chevron_h), Ink::Secondary);
 
+        // The text stops short of the chevron, cut with an ellipsis where
+        // it runs out of room.
+        let text_end = chevron_x - SELECT_TEXT_GAP;
         let mut left = x + SELECT_PAD;
         let Some(picker) = picker else {
             if let Some(w) = self.flag(out, language, left, line_y, line_h) {
                 left += w + 8.0;
             }
-            let name = self.text(&translate::name(language), format, chevron_x - left)?;
+            let room = (text_end - left).max(1.0);
+            let name = self.text(&translate::name(language), format, room)?;
             let name_at = out.items.len();
             out.glyph(name, left, line_y, Ink::Primary);
             return Ok((chevron_at, name_at));
@@ -622,7 +631,8 @@ impl Renderer {
         } else {
             (picker.query.to_string(), Ink::Primary, picker.caret)
         };
-        let line = self.text(&text, format, chevron_x - left)?;
+        let room = (text_end - left).max(1.0);
+        let line = self.text(&text, format, room)?;
         let (mut caret_x, mut caret_y) = (0.0, 0.0);
         let mut hit = DWRITE_HIT_TEST_METRICS::default();
         unsafe { line.HitTestTextPosition(at, false, &mut caret_x, &mut caret_y, &mut hit)? };
@@ -635,8 +645,9 @@ impl Renderer {
             accents: Vec::new(),
             selectable: false,
         });
+        // Past the ellipsis, the caret waits at the end of the room.
         out.caret = Some(Mark {
-            x: left + caret_x.round(),
+            x: left + caret_x.min(room).round(),
             y: line_y + hit.top,
             width: CARET_W,
             height: hit.height,
@@ -1060,14 +1071,28 @@ impl Renderer {
         out.y += 8.0;
         let mut x = 0.0;
         let mut line_h: f32 = 0.0;
+        let line_w = |text: &str, format| -> Result<f32> {
+            Ok(metrics(&self.text(text, format, f32::from(u16::MAX))?.layout).0)
+        };
+        let dot_w = line_w(SOURCE_DOT, &self.formats.footer)?;
+        let icon_w = line_w(EXTERNAL_ICON, &self.formats.external)?;
         for (i, (source, word)) in def.all_sources().into_iter().enumerate() {
-            if i > 0 {
-                let dot = self.text(" \u{00B7} ", &self.formats.footer, width)?;
+            let url = dictionary::source_url(source, word);
+            // A source that would run past the edge starts a line of its own.
+            let mut source_w = line_w(source, &self.formats.footer)?;
+            if url.is_some() {
+                source_w += 3.0 + icon_w;
+            }
+            if i > 0 && x + dot_w + source_w > width {
+                out.y += line_h + SOURCE_LINE_GAP;
+                (x, line_h) = (0.0, 0.0);
+            } else if i > 0 {
+                let dot = self.text(SOURCE_DOT, &self.formats.footer, width)?;
                 let (w, h) = out.text(dot, x, Ink::Tertiary);
                 x += w;
                 line_h = line_h.max(h);
             }
-            let (w, h) = match dictionary::source_url(source, word) {
+            let (w, h) = match url {
                 None => {
                     let label = self.text(source, &self.formats.footer, width)?;
                     out.text(label, x, Ink::Accent)
@@ -1092,6 +1117,10 @@ impl Renderer {
         Ok(())
     }
 }
+
+/// Between the sources in the footer, and between its lines when they wrap.
+const SOURCE_DOT: &str = " \u{00B7} ";
+const SOURCE_LINE_GAP: f32 = 4.0;
 
 /// How tall an article's picture is drawn, at most and at least, in DIPs.
 const PICTURE_MAX_H: f32 = 170.0;

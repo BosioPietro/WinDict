@@ -222,8 +222,29 @@ impl Settings {
         if (text, error) == (now.0.as_str(), now.1) {
             return Ok(());
         }
+        let before = self.note_row_height(note)?;
         self.notes[note as usize] = (text.to_owned(), error);
+        if self.view.is_some() && self.note_row_height(note)? != before {
+            // It wraps onto more lines, or fewer: its row grows or shrinks
+            // to fit it, and what's under it moves.
+            self.slide_view()?;
+            return self.refit();
+        }
         self.show_note(note, text, error, true)
+    }
+
+    /// How tall, in pixels, the row `note` is shown in is with what it
+    /// says now, if that row shows.
+    fn note_row_height(&self, note: Note) -> Result<Option<f32>> {
+        let rows = SECTIONS.iter().flat_map(|(_, rows)| rows.iter());
+        let Some(spec) = rows
+            .filter(|row| row.shown(&self.values))
+            .chain(&SHORTCUT_ROWS)
+            .find(|row| row.control.note() == Some(note))
+        else {
+            return Ok(None);
+        };
+        Ok(Some((self.row_height(spec)? * self.scale).round()))
     }
 
     pub(super) fn show_note(

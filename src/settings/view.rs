@@ -329,7 +329,7 @@ impl Settings {
         fade.set_scale(c, s)?;
         let scroller = container(c, &body, v3(0.0, 0.0))?;
 
-        let (group_x, group_w, row_h) = (px(GROUP_X), card_w - 2.0 * px(GROUP_X), px(ROW_H));
+        let (group_x, group_w) = (px(GROUP_X), card_w - 2.0 * px(GROUP_X));
         let (languages_layout, slack) = self.layout_languages()?;
         let translate_h =
             px(TRANSLATE_HEAD) + (languages_layout.height * s).ceil() + slack + px(TRANSLATE_FOOT);
@@ -359,14 +359,13 @@ impl Settings {
             y += label_size.Y + px(LABEL_GAP);
 
             let group_at = v3(group_x, y);
-            let heights: Vec<f32> = rows
+            let heights = rows
                 .iter()
                 .map(|row| match row.control {
-                    Control::Translate => translate_h,
-                    Control::Selection => px(SELECTION_H),
-                    _ => row_h,
+                    Control::Translate => Ok(translate_h),
+                    _ => Ok(px(self.row_height(row)?)),
                 })
-                .collect();
+                .collect::<Result<Vec<f32>>>()?;
             let group_h: f32 = heights.iter().sum();
             // The group with a row that folds has room for the list under
             // it, which the clip and outline show as it opens.
@@ -375,7 +374,7 @@ impl Settings {
                 _ => None,
             });
             let list_h = match fold {
-                Some(Fold::Shortcuts) => SHORTCUT_ROWS.len() as f32 * row_h,
+                Some(Fold::Shortcuts) => self.shortcut_heights()?.iter().sum(),
                 Some(Fold::Languages) => dicts::languages().count() as f32 * px(LANGUAGE_H),
                 None => 0.0,
             };
@@ -454,6 +453,7 @@ impl Settings {
                     outline: border,
                     group_w,
                     group_h,
+                    row_h: heights.last().copied().unwrap_or_default(),
                     list,
                     list_y: group_at.Y + group_h,
                     list_h,
@@ -747,7 +747,7 @@ impl Settings {
         let list = container(c, group, v3(0.0, top))?;
         list.SetOpacity(0.0)?;
         let at = v3(group_at.X, group_at.Y + top);
-        let (w, h) = (group.Size()?.X, (ROW_H * s).round());
+        let w = group.Size()?.X;
         // The line over the first, under the row the list opens out of.
         let line = Rect {
             w,
@@ -755,13 +755,10 @@ impl Settings {
             ..Rect::default()
         };
         rounded(c, r, &list, line, 0.0, t.separator())?;
-        for (i, spec) in SHORTCUT_ROWS.iter().enumerate() {
-            let row = Rect {
-                x: 0.0,
-                y: i as f32 * h,
-                w,
-                h,
-            };
+        let mut y = 0.0;
+        for (spec, h) in SHORTCUT_ROWS.iter().zip(self.shortcut_heights()?) {
+            let row = Rect { x: 0.0, y, w, h };
+            y += h;
             self.build_row(parts, &list, at, spec, row, languages)?;
         }
         Ok(list)
@@ -869,6 +866,45 @@ impl Settings {
         Ok((list, items))
     }
 
+    /// How tall `spec`'s row is, in DIPs: room for its name and its
+    /// description as they wrap (for a row with a note, what that says
+    /// now), and never less than `ROW_H`, or `SELECTION_H` for the ways of
+    /// reading the selection. Not for the default languages' row.
+    pub(super) fn row_height(&self, spec: &Row) -> Result<f32> {
+        let r = &self.renderer;
+        let height = |text: &str, face, room| {
+            Ok::<_, windows::core::Error>(r.layout_line(text, face, Ink::Primary, room)?.height)
+        };
+        let detail = match spec.control.note() {
+            Some(note) => self.notes[note as usize].0.as_str(),
+            None => spec.detail(),
+        };
+        Ok(match spec.control {
+            Control::Selection => {
+                let room = GROUP_W - ROW_PAD - TEXT_X;
+                let above = SELECTION_HEAD + SEGMENT_H + SELECTION_GAP;
+                let detail_h = height(detail, Face::Small, room)?;
+                (above + detail_h + TRANSLATE_PAD).ceil().max(SELECTION_H)
+            }
+            _ => {
+                let room = spec.control.room();
+                let title_h = height(spec.title(), Face::Setting, room)?;
+                let detail_h = height(detail, Face::Small, room)?;
+                let block = title_h + DETAIL_GAP + detail_h;
+                (block + 2.0 * ROW_TEXT_PAD).ceil().max(ROW_H)
+            }
+        })
+    }
+
+    /// How tall each of the shortcuts' rows is, in pixels.
+    pub(super) fn shortcut_heights(&self) -> Result<Vec<f32>> {
+        let s = self.scale;
+        SHORTCUT_ROWS
+            .iter()
+            .map(|spec| Ok((self.row_height(spec)? * s).round()))
+            .collect()
+    }
+
     /// One setting: its name and description on the left, its control on
     /// the right, and a line above unless it comes first (`row.y` is 0). `row`
     /// is its place in the `group`, which sits at `group_at` in the scroller.
@@ -917,12 +953,28 @@ impl Settings {
             | Control::Selection => None,
         };
 
-        let room = GROUP_W - ROW_PAD - TEXT_X - spec.control.width() - CONTROL_GAP;
+        let room = spec.control.room();
+        let email = matches!(spec.control, Control::Email);
+        // The info symbol after the email's name takes from its room.
+        let name_room = if email {
+            room - INFO_GAP - INFO_W
+        } else {
+            room
+        };
         let title = Text::new(c, group)?;
-        let name = r.layout_line(spec.title(), Face::Setting, Ink::Primary, room)?;
+        let name = r.layout_line(spec.title(), Face::Setting, Ink::Primary, name_room)?;
         let title_size = title.show(r, &name, s, t)?;
+        // What the note says now, for a row with one, as the row's height
+        // was measured from it (`restore` shows it again, in its ink).
+        let note = spec.control.note();
+        let said = note.map(|note| self.notes[note as usize].0.clone());
         let detail = Text::new(c, group)?;
-        let line = r.layout_line(spec.detail(), Face::Small, Ink::Secondary, room)?;
+        let line = r.layout_line(
+            said.as_deref().unwrap_or(spec.detail()),
+            Face::Small,
+            Ink::Secondary,
+            room,
+        )?;
         let detail_size = detail.show(r, &line, s, t)?;
         let icon = Text::new(c, group)?;
         let glyph = r.layout_line(spec.icon, Face::LargeButton, Ink::Primary, ICON_W)?;
@@ -932,13 +984,14 @@ impl Settings {
         let block = title_size.Y + px(DETAIL_GAP) + detail_size.Y;
         let text_y = row.y + ((row.h - block) / 2.0).round();
         title.visual.SetOffset(v3(px(TEXT_X), text_y))?;
-        if matches!(spec.control, Control::Email) {
-            // The info symbol follows the name, wherever that ends.
+        if email {
+            // The info symbol follows the name, wherever that ends, but
+            // not past its room: a longer name ends in an ellipsis first.
             let (_, name_w, _) = r.layout_field(spec.title(), Ink::Primary, 0)?;
             let info = Text::new(c, group)?;
             let glyph = r.layout_line(INFO_GLYPH, Face::Icon, Ink::Secondary, INFO_W)?;
             let size = info.show(r, &glyph, s, t)?;
-            let x = px(TEXT_X) + (name_w * s).round() + px(INFO_GAP);
+            let x = px(TEXT_X) + (name_w.min(name_room) * s).round() + px(INFO_GAP);
             let y = text_y + ((title_size.Y - size.Y) / 2.0).round();
             info.visual.SetOffset(v3(x, y))?;
             let at = Rect {
@@ -952,13 +1005,6 @@ impl Settings {
         let detail_at = v3(px(TEXT_X), text_y + title_size.Y + px(DETAIL_GAP));
         detail.visual.SetOffset(detail_at)?;
         // A description that changes cross-fades from the one before.
-        let note = match spec.control {
-            Control::Shortcut(shortcut) => Some(Note::of(shortcut)),
-            Control::Fold(Fold::Shortcuts) => Some(Note::Shortcuts),
-            Control::Fold(Fold::Languages) => Some(Note::Language),
-            Control::Switch(Switch::UiAccess) => Some(Note::UiAccess),
-            _ => None,
-        };
         if let Some(note) = note {
             parts.notes[note as usize] = Some(NoteView {
                 text: detail,

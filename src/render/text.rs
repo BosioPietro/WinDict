@@ -7,6 +7,10 @@ use super::*;
 /// spans 161 to 1887 of the 2048 units of a 14 DIP em, around its middle.
 const BUTTON_INK_BELOW: f32 = (1887.0 - 161.0) / 2.0 / 2048.0 * 14.0;
 
+/// The least room after a suggestion for the word it's a form of to show,
+/// in DIPs: less would be little more than its ellipsis.
+const MIN_FORM_ROOM: f32 = 40.0;
+
 impl Renderer {
     /// The word and its pronunciation, `indent` DIPs from the left, with
     /// room after them for a button `button` DIPs wide, if there's one.
@@ -155,7 +159,8 @@ impl Renderer {
     /// What's typed in a settings field, on one line in `ink`, its width,
     /// and where the caret goes when it's `at` UTF-16 units in.
     pub fn layout_field(&self, text: &str, ink: Ink, at: u32) -> Result<(Layout, f32, Caret)> {
-        let line = self.text(text, &self.formats.setting, 0.0)?;
+        // As wide as it is: what's typed is scrolled, never cut short.
+        let line = self.text(text, &self.formats.setting, f32::from(u16::MAX))?;
         let (w, height, _) = metrics(&line);
         let (mut x, mut y) = (0.0, 0.0);
         let mut hit = DWRITE_HIT_TEST_METRICS::default();
@@ -174,7 +179,7 @@ impl Renderer {
     /// Where the caret goes in a settings field holding `text` when it's
     /// clicked `x` DIPs in, in UTF-16 units.
     pub fn field_position(&self, text: &str, x: f32) -> Result<u32> {
-        let line = self.text(text, &self.formats.setting, 0.0)?;
+        let line = self.text(text, &self.formats.setting, f32::from(u16::MAX))?;
         let (mut trailing, mut inside) = (false.into(), false.into());
         let mut hit = DWRITE_HIT_TEST_METRICS::default();
         unsafe { line.HitTestPoint(x, 0.0, &mut trailing, &mut inside, &mut hit)? };
@@ -211,15 +216,18 @@ impl Renderer {
             let _ = line.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, range);
         }
         let (w, height) = out.text(line, x, Ink::Primary);
-        if let Some(base) = base {
-            let form_of =
-                self.text(&format!("\u{2192} {base}"), &self.formats.suggestion, width)?;
+        // In what room the word leaves, cut short where it runs out.
+        let room = width - w - 8.0;
+        if let Some(base) = base.filter(|_| room >= MIN_FORM_ROOM) {
+            let form_of = self.text(&format!("\u{2192} {base}"), &self.formats.suggestion, room)?;
             out.text(form_of, x + w + 8.0, Ink::Tertiary);
         }
         Ok(Layout::new(out.items, x + width, height))
     }
 
     /// Keys and what they do, on one line: "[Enter] Look up  [Esc] Close".
+    /// Each key is named as WinDict names it, and shown as its cap reads
+    /// in the current language ([`crate::i18n::Strings::key_label`]), here and below.
     pub fn layout_keys(&self, keys: &[(&str, &str)]) -> Result<Layout> {
         let (pad_x, pad_y, gap, spacing) = (6.0, 2.0, 6.0, 14.0);
         let mut out = Stack {
@@ -231,7 +239,7 @@ impl Renderer {
             if i > 0 {
                 x += spacing;
             }
-            let name = self.text(key, &self.formats.footer, 200.0)?;
+            let name = self.text(tr().key_label(key), &self.formats.footer, 200.0)?;
             let (w, h, _) = metrics(&name);
             let (cap_w, cap_h) = (w + 2.0 * pad_x, h + 2.0 * pad_y);
             out.items.push(Item::Key {
@@ -369,7 +377,7 @@ impl Renderer {
                 let logo = key == "Win";
                 let start = units(&shown);
                 shown.push(PAD);
-                shown.push_str(if logo { LOGO_ROOM } else { key });
+                shown.push_str(if logo { LOGO_ROOM } else { tr().key_label(key) });
                 shown.push(PAD);
                 let range = DWRITE_TEXT_RANGE {
                     startPosition: start,
@@ -435,7 +443,7 @@ impl Renderer {
             if i > 0 {
                 x += gap;
             }
-            let name = self.text(key, &self.formats.menu, 200.0)?;
+            let name = self.text(tr().key_label(key), &self.formats.menu, 200.0)?;
             let (w, h, _) = metrics(&name);
             // At least square, so one-letter keys don't look pinched.
             let cap_h = h + 2.0 * pad_y;

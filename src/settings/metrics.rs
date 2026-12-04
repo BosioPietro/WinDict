@@ -15,7 +15,11 @@ pub(super) const CLOSE_RADIUS: f32 = 5.0;
 pub(super) const GROUP_X: f32 = 16.0;
 pub(super) const GROUP_W: f32 = CARD_W - 2.0 * GROUP_X;
 pub(super) const GROUP_RADIUS: f32 = 8.0;
+/// The least a row is tall. One whose description wraps onto more lines
+/// is as tall as its name and description need, with `ROW_TEXT_PAD` above
+/// and below them.
 pub(super) const ROW_H: f32 = 60.0;
+pub(super) const ROW_TEXT_PAD: f32 = 8.0;
 pub(super) const ROW_PAD: f32 = 16.0;
 /// The icon before each name, and the space after it.
 pub(super) const ICON_W: f32 = 20.0;
@@ -78,7 +82,8 @@ pub(super) const TRANSLATE_PAD: f32 = 12.0;
 pub(super) const TRANSLATE_HEAD: f32 = 64.0;
 pub(super) const TRANSLATE_FOOT: f32 = 16.0;
 /// The way of reading the selection's row: its name, then the options from
-/// `SELECTION_HEAD` down, then two lines of what the chosen one does.
+/// `SELECTION_HEAD` down, then what the chosen one does: at least room for
+/// two lines of it, and taller for more.
 pub(super) const SELECTION_HEAD: f32 = 42.0;
 pub(super) const SELECTION_GAP: f32 = 8.0;
 pub(super) const SELECTION_H: f32 = 124.0;

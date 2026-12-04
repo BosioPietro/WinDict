@@ -189,12 +189,10 @@ impl Intro {
                 let taken = step == Step::Lookup && self.options.shortcut_taken;
                 if taken {
                     let warning = Text::new(c, &view.text)?;
-                    let line = r.layout_line(
-                        tr().intro_shortcut_taken,
-                        Face::Menu,
-                        Ink::Critical,
-                        TEXT_W,
-                    )?;
+                    // Wrapped, as it can run longer than a line in some
+                    // languages.
+                    let line =
+                        r.layout_paragraph(tr().intro_shortcut_taken, &[], Ink::Critical, TEXT_W)?;
                     let size = warning.show(r, &line, s, t)?;
                     warning.visual.SetOffset(v3(x, y))?;
                     y += size.Y + px(WARNING_GAP);

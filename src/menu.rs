@@ -18,7 +18,10 @@ use crate::ui::{self, scale, v2, v3, Animator, Frame, MARGIN};
 use crate::win::Window;
 
 // Geometry, in DIPs.
+/// The narrowest the card is; it widens for rows that need more room, as
+/// they can in other languages, up to `MAX_WIDTH`.
 const WIDTH: f32 = 204.0;
+const MAX_WIDTH: f32 = 360.0;
 const PAD_Y: f32 = 3.0;
 const ROW_H: f32 = 28.0;
 const TITLE_H: f32 = 26.0;
@@ -26,6 +29,8 @@ const SEPARATOR_H: f32 = 7.0;
 /// Space between the card's edge and the highlight.
 const INSET: f32 = 3.0;
 const TEXT_X: f32 = 14.0;
+/// The least room between a row's text and the check mark after it.
+const TEXT_GAP: f32 = 4.0;
 /// Distance from the card's right edge to the left of the check mark.
 const CHECK_FROM_RIGHT: f32 = 26.0;
 /// The dot by "Update app", like the one on the tray icon, centred where
@@ -132,6 +137,25 @@ fn entries(hotkey: &str, autostart: bool, update: Option<&str>) -> Vec<Entry> {
     entries
 }
 
+/// How wide the card has to be, in DIPs, for each of `entries` to show
+/// whole, given how wide `measure` finds a line of text in a face: as the
+/// widest needs, but never narrower than `WIDTH` nor wider than `MAX_WIDTH`,
+/// past which a row's text ends in an ellipsis.
+fn width_for(entries: &[Entry], measure: impl Fn(&str, Face) -> Result<f32>) -> Result<f32> {
+    let mut width = WIDTH;
+    for entry in entries {
+        let needs = match entry.kind {
+            Kind::Title => 2.0 * TEXT_X + measure(&entry.label, Face::Small)?,
+            Kind::Command { .. } => {
+                TEXT_X + measure(&entry.label, Face::Menu)? + TEXT_GAP + CHECK_FROM_RIGHT
+            }
+            Kind::Separator => 0.0,
+        };
+        width = width.max(needs);
+    }
+    Ok(width.min(MAX_WIDTH).ceil())
+}
+
 /// Where a row sits inside the card, in physical pixels.
 struct Row {
     top: f32,
@@ -162,9 +186,9 @@ impl Highlight {
         })
     }
 
-    fn apply(&self, theme: &Theme, s: f32) -> Result<()> {
+    fn apply(&self, theme: &Theme, s: f32, width: f32) -> Result<()> {
         self.brush.SetColor(theme.highlight())?;
-        let size = v2((WIDTH - 2.0 * INSET) * s, (ROW_H - 4.0) * s);
+        let size = v2((width - 2.0 * INSET) * s, (ROW_H - 4.0) * s);
         self.visual.SetSize(size)?;
         self.clip.SetSize(size)?;
         self.clip
@@ -187,6 +211,8 @@ pub struct Menu {
     theme: Theme,
     scale: f32,
     grow_up: bool,
+    /// Card width, in DIPs, as wide as its rows need.
+    width: f32,
     /// Window position and size, physical pixels.
     window: RECT,
     /// Card size, physical pixels.
@@ -228,6 +254,7 @@ impl Menu {
             theme,
             scale: 1.0,
             grow_up: false,
+            width: WIDTH,
             window: RECT::default(),
             card: (0.0, 0.0),
             selected: None,
@@ -255,6 +282,8 @@ impl Menu {
         let px = |dip: f32| (dip * s).round();
 
         let entries = entries(hotkey, autostart, update);
+        let renderer = &self.renderer;
+        self.width = width_for(&entries, |text, face| renderer.line_width(text, face))?;
         self.rows.clear();
         let mut y = px(PAD_Y);
         for entry in &entries {
@@ -269,7 +298,7 @@ impl Menu {
             });
             y += height;
         }
-        self.card = (px(WIDTH), y + px(PAD_Y));
+        self.card = (px(self.width), y + px(PAD_Y));
 
         let size = (self.card.0 as i32, self.card.1 as i32);
         let (card, grow_up) = placement(
@@ -297,7 +326,7 @@ impl Menu {
             s,
             false,
         )?;
-        self.highlight.apply(&theme, s)?;
+        self.highlight.apply(&theme, s, self.width)?;
         self.selected = None;
         Animator::stop(&self.highlight.visual, &["Offset", "Opacity"]);
         self.highlight.visual.SetOpacity(0.0)?;
@@ -495,7 +524,7 @@ impl Menu {
                 visuals.push(line);
             }
             Kind::Title => {
-                let width = WIDTH - 2.0 * TEXT_X;
+                let width = self.width - 2.0 * TEXT_X;
                 visuals.push(self.text(
                     &entry.label,
                     Face::Small,
@@ -506,7 +535,7 @@ impl Menu {
                 )?);
             }
             Kind::Command { checked, dot, .. } => {
-                let width = WIDTH - TEXT_X - CHECK_FROM_RIGHT;
+                let width = self.width - TEXT_X - CHECK_FROM_RIGHT;
                 visuals.push(self.text(
                     &entry.label,
                     Face::Menu,
@@ -521,7 +550,7 @@ impl Menu {
                         Face::Icon,
                         Ink::Primary,
                         16.0,
-                        WIDTH - CHECK_FROM_RIGHT,
+                        self.width - CHECK_FROM_RIGHT,
                         row,
                     )?);
                 }
@@ -546,7 +575,7 @@ impl Menu {
         dot.SetClip(&c.CreateGeometricClipWithGeometry(&circle)?)?;
         dot.SetSize(v2(size, size))?;
         dot.SetOffset(v3(
-            ((WIDTH - DOT_FROM_RIGHT) * s - size / 2.0).round(),
+            ((self.width - DOT_FROM_RIGHT) * s - size / 2.0).round(),
             row.top + ((row.height - size) / 2.0).round(),
         ))?;
         self.content.Children()?.InsertAtTop(&dot)?;
@@ -657,6 +686,56 @@ mod tests {
         let (card, grow_up) = placement(at(1850, 20), work, SIZE, 8, 8);
         assert!(!grow_up);
         assert_eq!(card.top, work.top + 8);
+    }
+
+    /// Seven DIPs a character, whatever the face.
+    fn measure(text: &str, _: Face) -> Result<f32> {
+        Ok(text.chars().count() as f32 * 7.0)
+    }
+
+    fn rows(hotkey: &str, reload: &str) -> Vec<Entry> {
+        vec![
+            Entry {
+                kind: Kind::Title,
+                label: format!("WinDict  -  {hotkey}"),
+            },
+            Entry::separator(),
+            Entry::command(Command::Reload, reload, false),
+            Entry::command(Command::Quit, "Quit", false),
+        ]
+    }
+
+    #[test]
+    fn keeps_its_width_for_short_rows() {
+        assert_eq!(
+            width_for(&rows("Ctrl+D", "Reload"), measure).unwrap(),
+            WIDTH
+        );
+    }
+
+    #[test]
+    fn widens_for_a_long_row() {
+        // A reload label like Portuguese's, too long for the narrowest card.
+        let label = "Recarregar configurações";
+        let width = width_for(&rows("Ctrl+D", label), measure).unwrap();
+        let needs = TEXT_X + measure(label, Face::Menu).unwrap() + TEXT_GAP + CHECK_FROM_RIGHT;
+        assert!(needs > WIDTH);
+        assert_eq!(width, needs.ceil());
+        // And for a shortcut of many keys in the title.
+        let hotkey = "Ctrl+Shift+Alt+Win+F12";
+        let width = width_for(&rows(hotkey, "Reload"), measure).unwrap();
+        assert!(
+            width >= 2.0 * TEXT_X + measure(&format!("WinDict  -  {hotkey}"), Face::Small).unwrap()
+        );
+    }
+
+    #[test]
+    fn stops_widening_somewhere() {
+        let label = "x".repeat(200);
+        assert_eq!(
+            width_for(&rows("Ctrl+D", &label), measure).unwrap(),
+            MAX_WIDTH
+        );
     }
 
     #[test]

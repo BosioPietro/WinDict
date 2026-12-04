@@ -171,6 +171,8 @@ struct FoldView {
     group_w: f32,
     /// The group's height with the list shut.
     group_h: f32,
+    /// The height of the row the list opens out of, at the group's bottom.
+    row_h: f32,
     /// The list, at the bottom of the group.
     list: ContainerVisual,
     /// Where the list starts in the scroller with every list shut, and
@@ -1141,12 +1143,11 @@ impl Settings {
         if open {
             if let Some(view) = &self.view {
                 let v = &view.folds[fold as usize];
-                let row_h = (ROW_H * self.scale).round();
                 let all = Rect {
                     x: 0.0,
-                    y: v.list_y - row_h,
+                    y: v.list_y - v.row_h,
                     w: self.card.0,
-                    h: v.list_h + row_h,
+                    h: v.list_h + v.row_h,
                 };
                 if let Some(all) = view.place(all, Some(fold), &self.open) {
                     self.scroll_into_view(all)?;
@@ -1378,8 +1379,24 @@ mod tests {
         let rows = SECTIONS.iter().flat_map(|(_, rows)| rows.iter());
         for row in rows.chain(&SHORTCUT_ROWS) {
             // Room for the name and description beside each control.
-            let room = GROUP_W - ROW_PAD - TEXT_X - row.control.width() - CONTROL_GAP;
-            assert!(room >= 120.0, "{}", row.title());
+            assert!(row.control.room() >= 120.0, "{}", row.title());
+        }
+    }
+
+    #[test]
+    fn each_note_has_its_row() {
+        // A note's row is measured for what it says, so it has to be found.
+        let rows: Vec<&Row> = SECTIONS
+            .iter()
+            .flat_map(|(_, rows)| rows.iter())
+            .chain(&SHORTCUT_ROWS)
+            .collect();
+        for note in NOTES {
+            let count = rows
+                .iter()
+                .filter(|row| row.control.note() == Some(note))
+                .count();
+            assert_eq!(count, 1, "{note:?}");
         }
     }
 

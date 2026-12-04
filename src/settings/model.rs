@@ -396,6 +396,24 @@ impl Control {
             Control::Translate | Control::Selection => 0.0,
         }
     }
+
+    /// How wide a row's name and description can be beside the control.
+    pub(super) fn room(self) -> f32 {
+        GROUP_W - ROW_PAD - TEXT_X - self.width() - CONTROL_GAP
+    }
+
+    /// The note that says what's under the row's name, for a row whose
+    /// description changes.
+    pub(super) fn note(self) -> Option<Note> {
+        match self {
+            Control::Shortcut(shortcut) => Some(Note::of(shortcut)),
+            Control::Fold(Fold::Shortcuts) => Some(Note::Shortcuts),
+            Control::Fold(Fold::Languages) => Some(Note::Language),
+            Control::Switch(Switch::UiAccess) => Some(Note::UiAccess),
+            Control::Selection => Some(Note::Selection),
+            _ => None,
+        }
+    }
 }
 
 /// A string of the current language, picked out of its [`Strings`]: the rows

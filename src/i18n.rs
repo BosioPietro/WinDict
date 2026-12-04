@@ -11,7 +11,9 @@
 //! with [`fill`]: the translation decides where it falls in the sentence.
 //!
 //! What stays as it is: names of languages (each in itself, so they can be
-//! found whichever language WinDict is in), key names, and "WinDict".
+//! found whichever language WinDict is in), key names, and "WinDict". The
+//! few keys whose caps read otherwise in a language ("Strg") are shown as
+//! they read there with [`Strings::key_label`], but named as ever.
 
 mod de;
 mod es;
@@ -117,6 +119,10 @@ strings! {
     translate_placeholder: "Type text to translate",
     no_suggestions: "No matches in the offline dictionary",
     no_suggestions_online: "No offline matches \u{2014} Enter searches online",
+    /// The keys as their caps read on the keyboards of the language.
+    key_enter: "Enter",
+    key_esc: "Esc",
+    key_ctrl: "Ctrl",
     /// Beside the Enter key.
     key_look_up: "Look up",
     key_translate: "Translate",
@@ -152,8 +158,13 @@ strings! {
     pos_conjunction: "conjunction",
     pos_article: "article",
     pos_abbreviation: "abbreviation",
+    pos_determiner: "determiner",
     pos_numeral: "numeral",
+    pos_proper_noun: "proper noun",
     pos_contraction: "contraction",
+    pos_participle: "participle",
+    pos_idiom: "idiom",
+    pos_proverb: "proverb",
     pos_other: "other",
 
     // The card: translating.
@@ -433,15 +444,15 @@ strings! {
 
     // Errors, which reach the user as the detail of a message.
     /// `{hotkey}`.
-    hotkey_many_keys: "\"{hotkey}\" has more than one non-modifier key",
+    hotkey_many_keys: "\u{201C}{hotkey}\u{201D} has more than one non-modifier key",
     /// `{key}`, `{hotkey}`.
-    hotkey_unknown_key: "Unknown key \"{key}\" in \"{hotkey}\"",
+    hotkey_unknown_key: "Unknown key \u{201C}{key}\u{201D} in \u{201C}{hotkey}\u{201D}",
     /// `{hotkey}`.
-    hotkey_no_key: "\"{hotkey}\" has no key besides modifiers",
+    hotkey_no_key: "\u{201C}{hotkey}\u{201D} has no key besides modifiers",
     /// `{hotkey}`.
-    hotkey_no_modifier: "\"{hotkey}\" needs Ctrl, Alt or Win",
-    network_unavailable: "Couldn't reach the dictionary. Check your connection.",
-    network_init_failed: "Could not initialise the network stack.",
+    hotkey_no_modifier: "\u{201C}{hotkey}\u{201D} needs Ctrl, Alt or Win",
+    network_unavailable: "Couldn\u{2019}t reach the dictionary. Check your connection.",
+    network_init_failed: "Couldn\u{2019}t initialize the network stack.",
     response_too_large: "The dictionary response was unexpectedly large.",
     too_many_lookups: "Too many lookups, try again in a moment.",
     /// `{code}`: an HTTP status.
@@ -603,23 +614,40 @@ pub fn fill(template: &str, args: &[(&str, &dyn Display)]) -> String {
 impl Strings {
     /// How a part of speech, as the dictionaries name it ("noun"), is
     /// written. Anything else, like what a translator calls one, as it is.
+    /// Online sources name more than the dictionaries do, and in any case.
     pub fn part_of_speech<'a>(&'a self, key: &'a str) -> &'a str {
-        match key {
+        match key.trim().to_lowercase().as_str() {
             "noun" => self.pos_noun,
             "verb" => self.pos_verb,
             "adjective" => self.pos_adjective,
             "adverb" => self.pos_adverb,
             "phrase" => self.pos_phrase,
-            "interjection" => self.pos_interjection,
+            "interjection" | "exclamation" => self.pos_interjection,
             "pronoun" => self.pos_pronoun,
             "preposition" => self.pos_preposition,
             "conjunction" => self.pos_conjunction,
             "article" => self.pos_article,
-            "abbreviation" => self.pos_abbreviation,
-            "numeral" => self.pos_numeral,
+            "abbreviation" | "acronym" | "initialism" => self.pos_abbreviation,
+            "determiner" => self.pos_determiner,
+            "numeral" | "number" => self.pos_numeral,
+            "proper noun" => self.pos_proper_noun,
             "contraction" => self.pos_contraction,
+            "participle" => self.pos_participle,
+            "idiom" => self.pos_idiom,
+            "proverb" => self.pos_proverb,
             "other" => self.pos_other,
             _ => key,
+        }
+    }
+
+    /// How the key WinDict calls `name` ("Ctrl", "Enter", "Esc") reads on
+    /// its cap; the others read the same everywhere.
+    pub fn key_label<'a>(&'a self, name: &'a str) -> &'a str {
+        match name {
+            "Ctrl" => self.key_ctrl,
+            "Enter" => self.key_enter,
+            "Esc" => self.key_esc,
+            _ => name,
         }
     }
 }
@@ -713,22 +741,42 @@ mod tests {
         // `..EN` lets a forgotten string through in English; these are the
         // ones that read the same in the language too.
         const SAME: &[(Language, &[&str])] = &[
-            (Language::Italian, &["intro_size", "off", "wikipedia"]),
+            (
+                Language::Italian,
+                &["key_esc", "key_ctrl", "intro_size", "off", "wikipedia"],
+            ),
             (
                 Language::Spanish,
-                &["intro_size", "general", "wikipedia", "pos_numeral"],
+                &[
+                    "key_esc",
+                    "key_ctrl",
+                    "pos_numeral",
+                    "intro_size",
+                    "general",
+                    "wikipedia",
+                ],
             ),
             (
                 Language::French,
                 &[
+                    "key_ctrl",
                     "pos_interjection",
                     "pos_article",
                     "pos_contraction",
                     "animations",
                 ],
             ),
-            (Language::German, &["theme_system", "wikipedia"]),
-            (Language::Portuguese, &["intro_size", "pos_numeral"]),
+            (Language::German, &["key_esc", "theme_system", "wikipedia"]),
+            (
+                Language::Portuguese,
+                &[
+                    "key_enter",
+                    "key_esc",
+                    "key_ctrl",
+                    "pos_numeral",
+                    "intro_size",
+                ],
+            ),
         ];
         assert_eq!(
             SAME.len(),
@@ -750,6 +798,31 @@ mod tests {
     fn names_parts_of_speech() {
         assert_eq!(EN.part_of_speech("noun"), "noun");
         assert_eq!(EN.part_of_speech("nom"), "nom");
+        // What online sources call them, in whatever case.
+        let it = Language::Italian.strings();
+        assert_eq!(it.part_of_speech("Proper noun"), "nome proprio");
+        assert_eq!(it.part_of_speech("exclamation"), it.pos_interjection);
+        assert_eq!(it.part_of_speech("acronym"), it.pos_abbreviation);
+        for (tag, name) in [
+            ("determiner", "determinante"),
+            ("numeral", "numerale"),
+            ("contraction", "contrazione"),
+            ("participle", "participio"),
+            ("idiom", "modo di dire"),
+            ("proverb", "proverbio"),
+        ] {
+            assert_eq!(it.part_of_speech(tag), name);
+        }
+        assert_eq!(it.part_of_speech("Suffix"), "Suffix");
+    }
+
+    #[test]
+    fn labels_keys_as_their_caps_read() {
+        let de = Language::German.strings();
+        assert_eq!(de.key_label("Ctrl"), "Strg");
+        assert_eq!(de.key_label("Alt"), "Alt");
+        assert_eq!(EN.key_label("Enter"), "Enter");
+        assert_eq!(Language::French.strings().key_label("Esc"), "Échap");
     }
 
     #[test]

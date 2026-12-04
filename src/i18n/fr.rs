@@ -61,6 +61,9 @@ pub const FR: Strings = Strings {
     translate_placeholder: "Tapez un texte à traduire",
     no_suggestions: "Aucun résultat dans le dictionnaire hors ligne",
     no_suggestions_online: "Aucun résultat hors ligne \u{2014} Entrée pour chercher en ligne",
+    key_enter: "Entrée",
+    key_esc: "Échap",
+    key_ctrl: "Ctrl",
     key_look_up: "Chercher",
     key_translate: "Traduire",
     key_close: "Fermer",
@@ -87,8 +90,13 @@ pub const FR: Strings = Strings {
     pos_conjunction: "conjonction",
     pos_article: "article",
     pos_abbreviation: "abréviation",
+    pos_determiner: "déterminant",
     pos_numeral: "numéral",
+    pos_proper_noun: "nom propre",
     pos_contraction: "contraction",
+    pos_participle: "participe",
+    pos_idiom: "expression",
+    pos_proverb: "proverbe",
     pos_other: "autre",
 
     // The card: translating.

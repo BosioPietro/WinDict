@@ -468,6 +468,8 @@ const CHECK_ICON: &str = crate::ui::CHECK_GLYPH;
 // between them, and the list under the one being picked.
 pub const SELECT_H: f32 = 36.0;
 const SELECT_PAD: f32 = 10.0;
+/// Between a box's text and its chevron.
+const SELECT_TEXT_GAP: f32 = 6.0;
 const CONTROL_RADIUS: f32 = 5.0;
 const SWAP_W: f32 = 32.0;
 const SWAP_GAP: f32 = 6.0;
@@ -841,9 +843,22 @@ fn create_formats(dwrite: &IDWriteFactory) -> Result<Formats> {
         }
         Ok::<_, windows::core::Error>(format)
     };
+    // A line that doesn't wrap ends in an ellipsis where it runs out of
+    // room, rather than running over what's beside it. (What's typed is
+    // laid out as wide as it is, so it's never cut.)
+    let one_line = |format: &IDWriteTextFormat| unsafe {
+        format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        let trimming = DWRITE_TRIMMING {
+            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+            delimiter: 0,
+            delimiterCount: 0,
+        };
+        let sign = dwrite.CreateEllipsisTrimmingSign(format)?;
+        format.SetTrimming(&trimming, &sign)
+    };
     let normal = DWRITE_FONT_STYLE_NORMAL;
     let menu = make(&text, 13.0, DWRITE_FONT_WEIGHT_NORMAL, normal, 0.0)?;
-    unsafe { menu.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)? };
+    one_line(&menu)?;
     // Windows 11 ships Segoe Fluent Icons; Windows 10 has Segoe MDL2 Assets.
     let fluent = HSTRING::from("Segoe Fluent Icons");
     let has_fluent = font_exists(dwrite, &fluent);
@@ -876,11 +891,11 @@ fn create_formats(dwrite: &IDWriteFactory) -> Result<Formats> {
         normal,
         0.0,
     )?;
-    unsafe { suggestion.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)? };
+    one_line(&suggestion)?;
     let setting = make(&text, 14.0, DWRITE_FONT_WEIGHT_NORMAL, normal, 0.0)?;
-    unsafe { setting.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)? };
+    one_line(&setting)?;
     let value = make(&text, 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, normal, 0.0)?;
-    unsafe { value.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)? };
+    one_line(&value)?;
     let chrome = make(&symbols, 10.0, DWRITE_FONT_WEIGHT_NORMAL, normal, 0.0)?;
     unsafe { chrome.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)? };
     Ok(Formats {
