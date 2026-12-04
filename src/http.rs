@@ -119,110 +119,140 @@ pub fn offline() -> bool {
 
 /// Performs `GET https://{host}{path}` and returns the status code and body.
 pub fn get(host: &str, path: &str) -> Result<(u32, Vec<u8>), String> {
+    let response = Response::open(host, path)?;
     let mut body = Vec::new();
-    let status = request(host, path, GET_LIMIT, |chunk| {
+    response.read(GET_LIMIT, |chunk| {
         body.extend_from_slice(chunk);
         if body.len() > MAX_BODY {
             return Err(tr().response_too_large.into());
         }
         Ok(())
     })?;
-    Ok((status, body))
+    Ok((response.status, body))
 }
 
-/// Performs `GET https://{host}{path}`, following redirects, and hands the
-/// body to `sink` as it arrives, which can stop it with an error. Returns
-/// the status code. Meant for big downloads: it may take long, so long as
-/// the body keeps coming at a fair pace.
+/// Performs `GET https://{host}{path}`, following redirects, and, if it
+/// succeeds (200), hands the body to `sink` as it arrives, which can stop
+/// it with an error. Returns the status code: the body of any other, such
+/// as an error page, is never read, so `sink` only ever sees the file
+/// asked for. Meant for big downloads: it may take long, so long as the
+/// body keeps coming at a fair pace.
 pub fn fetch(
     host: &str,
     path: &str,
     sink: impl FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<u32, String> {
-    request(host, path, FETCH_LIMIT, sink)
+    let response = Response::open(host, path)?;
+    if response.status == 200 {
+        response.read(FETCH_LIMIT, sink)?;
+    }
+    Ok(response.status)
 }
 
-/// `fetch`, given up on once past `limit`.
-fn request(
-    host: &str,
-    path: &str,
-    limit: Limit,
-    mut sink: impl FnMut(&[u8]) -> Result<(), String>,
-) -> Result<u32, String> {
-    let start = Instant::now();
-    let unreachable = || tr().network_unavailable.to_string();
-    let session = session()?;
-    let connect = Handle(unsafe {
-        WinHttpConnect(
-            session.0,
-            &HSTRING::from(host),
-            INTERNET_DEFAULT_HTTPS_PORT,
-            0,
-        )
-    });
-    if connect.0.is_null() {
-        return Err(unreachable());
-    }
-    let request = Handle(unsafe {
-        WinHttpOpenRequest(
-            connect.0,
-            w!("GET"),
-            &HSTRING::from(path),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
-        )
-    });
-    if request.0.is_null() {
-        return Err(unreachable());
-    }
-    unsafe {
-        WinHttpSendRequest(request.0, None, None, 0, 0, 0).map_err(|_| unreachable())?;
-        WinHttpReceiveResponse(request.0, std::ptr::null_mut()).map_err(|_| unreachable())?;
-    }
+fn unreachable() -> String {
+    tr().network_unavailable.to_string()
+}
 
-    let mut status: u32 = 0;
-    let mut len = std::mem::size_of::<u32>() as u32;
-    unsafe {
-        WinHttpQueryHeaders(
-            request.0,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            PCWSTR::null(),
-            Some(&mut status as *mut u32 as *mut c_void),
-            &mut len,
-            std::ptr::null_mut(),
-        )
-    }
-    .map_err(|_| unreachable())?;
+/// A request sent, whose status has come back and whose body is yet to be
+/// read.
+struct Response {
+    request: Handle,
+    // Closed after `request`, which is made through it.
+    _connect: Handle,
+    status: u32,
+    start: Instant,
+}
 
-    let mut chunk = vec![0u8; CHUNK];
-    let mut received = 0u64;
-    loop {
-        // Checked between reads, each bounded by the receive timeout, so a
-        // request ends at most that much past its limit.
-        if limit.exceeded(start.elapsed(), received) {
+impl Response {
+    /// Sends `GET https://{host}{path}` and waits for the status.
+    fn open(host: &str, path: &str) -> Result<Self, String> {
+        let start = Instant::now();
+        let session = session()?;
+        let connect = Handle(unsafe {
+            WinHttpConnect(
+                session.0,
+                &HSTRING::from(host),
+                INTERNET_DEFAULT_HTTPS_PORT,
+                0,
+            )
+        });
+        if connect.0.is_null() {
             return Err(unreachable());
         }
-        let mut read = 0u32;
-        // SAFETY: WinHTTP writes at most `chunk.len()` bytes, and says how
-        // many in `read`.
+        let request = Handle(unsafe {
+            WinHttpOpenRequest(
+                connect.0,
+                w!("GET"),
+                &HSTRING::from(path),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                std::ptr::null(),
+                WINHTTP_FLAG_SECURE,
+            )
+        });
+        if request.0.is_null() {
+            return Err(unreachable());
+        }
         unsafe {
-            WinHttpReadData(
+            WinHttpSendRequest(request.0, None, None, 0, 0, 0).map_err(|_| unreachable())?;
+            WinHttpReceiveResponse(request.0, std::ptr::null_mut()).map_err(|_| unreachable())?;
+        }
+
+        let mut status: u32 = 0;
+        let mut len = std::mem::size_of::<u32>() as u32;
+        unsafe {
+            WinHttpQueryHeaders(
                 request.0,
-                chunk.as_mut_ptr() as *mut c_void,
-                chunk.len() as u32,
-                &mut read,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some(&mut status as *mut u32 as *mut c_void),
+                &mut len,
+                std::ptr::null_mut(),
             )
         }
         .map_err(|_| unreachable())?;
-        if read == 0 {
-            break;
-        }
-        received += u64::from(read);
-        sink(&chunk[..read as usize])?;
+        Ok(Self {
+            request,
+            _connect: connect,
+            status,
+            start,
+        })
     }
-    Ok(status)
+
+    /// Hands the body to `sink` as it arrives, giving up once the request,
+    /// from when it was sent, runs past `limit`.
+    fn read(
+        &self,
+        limit: Limit,
+        mut sink: impl FnMut(&[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut chunk = vec![0u8; CHUNK];
+        let mut received = 0u64;
+        loop {
+            // Checked between reads, each bounded by the receive timeout, so
+            // a request ends at most that much past its limit.
+            if limit.exceeded(self.start.elapsed(), received) {
+                return Err(unreachable());
+            }
+            let mut read = 0u32;
+            // SAFETY: WinHTTP writes at most `chunk.len()` bytes, and says
+            // how many in `read`.
+            unsafe {
+                WinHttpReadData(
+                    self.request.0,
+                    chunk.as_mut_ptr() as *mut c_void,
+                    chunk.len() as u32,
+                    &mut read,
+                )
+            }
+            .map_err(|_| unreachable())?;
+            if read == 0 {
+                return Ok(());
+            }
+            received += u64::from(read);
+            sink(&chunk[..read as usize])?;
+        }
+    }
 }
 
 #[cfg(test)]

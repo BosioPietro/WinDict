@@ -5,10 +5,13 @@
 //!
 //! [`save`], which fetches them, also fetches updates (`update`).
 
-use std::io::Write;
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
+use windows::Win32::Security::Cryptography::{
+    BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash, BCryptHashData, BCRYPT_HASH_HANDLE,
+    BCRYPT_SHA256_ALG_HANDLE,
+};
 
 use crate::http;
 use crate::i18n::{fill, tr};
@@ -122,7 +125,7 @@ fn in_place(file: &File, path: &Path) -> bool {
     if std::fs::read_to_string(&note).is_ok_and(|hash| hash.trim() == file.sha256) {
         return true;
     }
-    let right = std::fs::read(path).is_ok_and(|bytes| file.matches(&bytes));
+    let right = std::fs::File::open(path).is_ok_and(|f| file.matches_read(f).unwrap_or(false));
     if right {
         let _ = std::fs::write(&note, file.sha256);
     }
@@ -165,36 +168,104 @@ pub fn save(file: &File, path: &Path, progress: &mut impl FnMut(u32)) -> Result<
 }
 
 fn fetch(file: &File, part: &Path, progress: &mut impl FnMut(u32)) -> Result<(), String> {
-    let mut out = std::fs::File::create(part).map_err(unsaved)?;
-    let mut bytes = Vec::with_capacity(file.size as usize);
+    let out = std::fs::File::create(part).map_err(unsaved)?;
+    let mut receiving = Receiving::new(file, BufWriter::with_capacity(WRITE_BUFFER, out))?;
     let mut shown = 0;
     let path = format!("{RELEASES}{}/{}", file.release, file.name);
-    // More than it said it was: what to say is picked below, once the fetch
-    // has returned, so the sink needs no words.
-    let mut oversized = false;
+    // Why the sink stopped, if it did: what to say is picked below, once
+    // the fetch has returned, so the sink needs no words.
+    let mut stopped = None;
     let status = http::fetch(HOST, &path, |chunk| {
-        bytes.extend_from_slice(chunk);
-        if bytes.len() as u64 > file.size {
-            oversized = true;
-            return Err(String::new());
-        }
-        let percent = (bytes.len() as u64 * 100 / file.size.max(1)) as u32;
+        receiving.take(chunk).map_err(|e| {
+            stopped = Some(e);
+            String::new()
+        })?;
+        let percent = (receiving.received * 100 / file.size.max(1)) as u32;
         if percent != shown {
             shown = percent;
             progress(percent);
         }
         Ok(())
     })
-    .map_err(|_| if oversized { damaged() } else { unreachable() })?;
+    .map_err(|_| stopped.take().map_or_else(unreachable, Stop::message))?;
     if status != 200 {
         return Err(fill(tr().download_status, &[("status", &status)]));
     }
-    if !file.matches(&bytes) {
-        return Err(damaged());
-    }
-    out.write_all(&bytes)
-        .and_then(|()| out.sync_all())
+    let out = receiving.finish()?;
+    out.into_inner()
+        .map_err(|e| unsaved(e.into_error()))?
+        .sync_all()
         .map_err(unsaved)
+}
+
+/// How much is written to the file being downloaded at a time.
+const WRITE_BUFFER: usize = 256 * 1024;
+/// How much of a file is read at a time to check it.
+const READ_CHUNK: usize = 64 * 1024;
+
+/// A file coming in: each piece is hashed and written to `out` as it
+/// arrives, so not even the biggest is ever held whole.
+struct Receiving<'a, W: Write> {
+    file: &'a File<'a>,
+    out: W,
+    hash: Sha256,
+    received: u64,
+}
+
+/// Why a [`Receiving`] gave up.
+#[derive(Debug)]
+enum Stop {
+    /// More came than the file is: it isn't the one asked for.
+    Oversized,
+    /// The hash couldn't be computed.
+    Hash,
+    Write(std::io::Error),
+}
+
+impl Stop {
+    fn message(self) -> String {
+        match self {
+            Stop::Oversized | Stop::Hash => damaged(),
+            Stop::Write(e) => unsaved(e),
+        }
+    }
+}
+
+impl<'a, W: Write> Receiving<'a, W> {
+    fn new(file: &'a File<'a>, out: W) -> Result<Self, String> {
+        Ok(Self {
+            file,
+            out,
+            hash: Sha256::new().ok_or_else(damaged)?,
+            received: 0,
+        })
+    }
+
+    fn take(&mut self, chunk: &[u8]) -> Result<(), Stop> {
+        self.received += chunk.len() as u64;
+        if self.received > self.file.size {
+            return Err(Stop::Oversized);
+        }
+        if !self.hash.update(chunk) {
+            return Err(Stop::Hash);
+        }
+        self.out.write_all(chunk).map_err(Stop::Write)
+    }
+
+    /// `out`, with all that came written to it, if it was the whole file
+    /// and nothing else.
+    fn finish(self) -> Result<W, String> {
+        let right = self.received == self.file.size
+            && self
+                .hash
+                .finish()
+                .is_some_and(|h| hex(&h) == self.file.sha256);
+        if right {
+            Ok(self.out)
+        } else {
+            Err(damaged())
+        }
+    }
 }
 
 fn unreachable() -> String {
@@ -227,17 +298,82 @@ impl Download {
 }
 
 impl File<'_> {
+    /// Whether what `source` reads is the file, whole and as released. It's
+    /// read a piece at a time, and no further than the file is long.
+    fn matches_read(&self, mut source: impl Read) -> std::io::Result<bool> {
+        let Some(mut hash) = Sha256::new() else {
+            return Ok(false);
+        };
+        let mut chunk = vec![0u8; READ_CHUNK];
+        let mut read = 0u64;
+        loop {
+            let n = match source.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            read += n as u64;
+            if read > self.size || !hash.update(&chunk[..n]) {
+                return Ok(false);
+            }
+        }
+        Ok(read == self.size && hash.finish().is_some_and(|h| hex(&h) == self.sha256))
+    }
+
     /// Whether `bytes` are the file, whole and as released.
+    #[cfg(test)]
     fn matches(&self, bytes: &[u8]) -> bool {
-        bytes.len() as u64 == self.size && sha256(bytes).is_some_and(|h| hex(&h) == self.sha256)
+        self.matches_read(bytes).unwrap_or(false)
     }
 }
 
+/// SHA-256 computed a piece at a time, by Windows (CNG).
+struct Sha256(BCRYPT_HASH_HANDLE);
+
+impl Sha256 {
+    fn new() -> Option<Self> {
+        let mut handle = BCRYPT_HASH_HANDLE::default();
+        // SAFETY: the SHA-256 pseudo-handle needs no provider to be opened
+        // (Windows 10 and later), and CNG keeps the hash object itself when
+        // none is given.
+        unsafe { BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &mut handle, None, None, 0) }
+            .is_ok()
+            .then_some(Self(handle))
+    }
+
+    /// Adds `bytes` to what's hashed; false if it couldn't be.
+    fn update(&mut self, bytes: &[u8]) -> bool {
+        // Fed in pieces CNG can take the length of.
+        bytes
+            .chunks(u32::MAX as usize)
+            .all(|piece| unsafe { BCryptHashData(self.0, piece, 0) }.is_ok())
+    }
+
+    fn finish(self) -> Option<[u8; 32]> {
+        let mut hash = [0u8; 32];
+        unsafe { BCryptFinishHash(self.0, &mut hash, 0) }
+            .is_ok()
+            .then_some(hash)
+    }
+}
+
+impl Drop for Sha256 {
+    fn drop(&mut self) {
+        // SAFETY: the handle was made by `BCryptCreateHash` and is only
+        // destroyed here.
+        unsafe {
+            let _ = BCryptDestroyHash(self.0);
+        }
+    }
+}
+
+/// The SHA-256 of `bytes`, all at once.
+#[cfg(test)]
 fn sha256(bytes: &[u8]) -> Option<[u8; 32]> {
-    let mut hash = [0u8; 32];
-    unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, bytes, &mut hash) }
-        .is_ok()
-        .then_some(hash)
+    let mut hash = Sha256::new()?;
+    hash.update(bytes).then_some(())?;
+    hash.finish()
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -260,6 +396,121 @@ mod tests {
             abc.as_deref(),
             Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         );
+    }
+
+    /// The SHA-256 of a million "a"s, from FIPS 180-2.
+    const MILLION_A: &str = "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0";
+    const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    #[test]
+    fn hashes_known_vectors() {
+        let two_blocks =
+            sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq").map(|h| hex(&h));
+        assert_eq!(
+            two_blocks.as_deref(),
+            Some("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+        );
+        let million = sha256(&vec![b'a'; 1_000_000]).map(|h| hex(&h));
+        assert_eq!(million.as_deref(), Some(MILLION_A));
+    }
+
+    #[test]
+    fn hashes_the_same_however_it_is_cut() {
+        let data: Vec<u8> = (0..10_000u32).map(|i| (i * 31 % 251) as u8).collect();
+        let whole = sha256(&data).unwrap();
+        // Around SHA-256's 64-byte blocks and its 55/56-byte padding edge.
+        for size in [1, 55, 56, 63, 64, 65, 127, 128, 4096, 9_999] {
+            let mut hash = Sha256::new().unwrap();
+            for piece in data.chunks(size) {
+                assert!(hash.update(piece));
+            }
+            assert_eq!(hash.finish().unwrap(), whole, "pieces of {size}");
+        }
+        // Empty pieces change nothing.
+        let mut hash = Sha256::new().unwrap();
+        assert!(hash.update(b""));
+        assert!(hash.update(b"abc"));
+        assert!(hash.update(b""));
+        assert_eq!(hex(&hash.finish().unwrap()), ABC);
+    }
+
+    #[test]
+    fn hashes_left_unfinished_are_let_go() {
+        for _ in 0..1000 {
+            let mut hash = Sha256::new().unwrap();
+            assert!(hash.update(b"abc"));
+        }
+    }
+
+    fn abc() -> File<'static> {
+        File {
+            release: DICTIONARIES,
+            name: "xx.wdict",
+            size: 3,
+            sha256: ABC,
+        }
+    }
+
+    #[test]
+    fn writes_what_comes_while_hashing_it() {
+        let file = abc();
+        let mut receiving = Receiving::new(&file, Vec::new()).unwrap();
+        for piece in [&b"a"[..], b"", b"bc"] {
+            receiving.take(piece).unwrap();
+        }
+        assert_eq!(receiving.received, 3);
+        assert_eq!(receiving.finish().unwrap(), b"abc");
+    }
+
+    #[test]
+    fn refuses_what_is_not_the_file() {
+        let file = abc();
+        // Too much: stopped as soon as it's past the size.
+        let mut receiving = Receiving::new(&file, Vec::new()).unwrap();
+        receiving.take(b"ab").unwrap();
+        assert!(matches!(receiving.take(b"cd"), Err(Stop::Oversized)));
+        // Too little, or something else of the same size.
+        let mut receiving = Receiving::new(&file, Vec::new()).unwrap();
+        receiving.take(b"ab").unwrap();
+        assert!(receiving.finish().is_err());
+        let mut receiving = Receiving::new(&file, Vec::new()).unwrap();
+        receiving.take(b"abd").unwrap();
+        assert!(receiving.finish().is_err());
+    }
+
+    #[test]
+    fn says_why_writing_failed() {
+        struct Full;
+        impl Write for Full {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::StorageFull.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let file = abc();
+        let mut receiving = Receiving::new(&file, Full).unwrap();
+        match receiving.take(b"abc") {
+            Err(Stop::Write(e)) => assert_eq!(e.kind(), std::io::ErrorKind::StorageFull),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn checks_what_is_read_a_piece_at_a_time() {
+        let file = File {
+            release: DICTIONARIES,
+            name: "xx.wdict",
+            size: 1_000_000,
+            sha256: MILLION_A,
+        };
+        let mut a = vec![b'a'; 1_000_001];
+        assert!(file.matches_read(&a[..1_000_000]).unwrap());
+        assert!(!file.matches_read(&a[..]).unwrap());
+        assert!(!file.matches_read(&a[..999_999]).unwrap());
+        a[READ_CHUNK] = b'b';
+        assert!(!file.matches_read(&a[..1_000_000]).unwrap());
     }
 
     #[test]
@@ -326,6 +577,30 @@ mod tests {
         std::fs::write(checked(&path), "0000").unwrap();
         std::fs::write(&path, b"abd").unwrap();
         assert!(!in_place(&file, &path));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checks_a_big_file_in_place() {
+        let dir = std::env::temp_dir().join(format!("windict-dicts-big-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("xx.wdict");
+        let file = File {
+            release: DICTIONARIES,
+            name: "xx.wdict",
+            size: 1_000_000,
+            sha256: MILLION_A,
+        };
+        // Many chunks long, with the change in the last one.
+        let mut a = vec![b'a'; 1_000_000];
+        a[999_999] = b'b';
+        std::fs::write(&path, &a).unwrap();
+        assert!(!in_place(&file, &path));
+        a[999_999] = b'a';
+        std::fs::write(&path, &a).unwrap();
+        assert!(in_place(&file, &path));
+        assert_eq!(std::fs::read_to_string(checked(&path)).unwrap(), MILLION_A);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
